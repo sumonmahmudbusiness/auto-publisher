@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       burst:
-        description: "Upload everything in INBOX now (up to the daily limit)"
-        type: boolean
-        default: false
+        description: "true = ignore the per-run limit (dashboard: run all now)"
+        required: false
+        default: "false"
 concurrency:
   group: publish
   cancel-in-progress: false
@@ -40,7 +40,13 @@ jobs:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
           FB_TOKENS: ${{ secrets.FB_TOKENS }}
+          FB_PAGE_TOKEN_MB: ${{ secrets.FB_PAGE_TOKEN_MB }}
+          FB_PAGE_TOKEN_KK: ${{ secrets.FB_PAGE_TOKEN_KK }}
+          FB_PAGE_TOKEN_BB: ${{ secrets.FB_PAGE_TOKEN_BB }}
+          FB_PAGE_TOKEN_OC: ${{ secrets.FB_PAGE_TOKEN_OC }}
+          FB_PAGE_TOKEN_TS: ${{ secrets.FB_PAGE_TOKEN_TS }}
+          TT_TOKENS: ${{ secrets.TT_TOKENS }}
           BURST: ${{ github.event.inputs.burst }}
           YT_PRIVACY: unlisted
-          PUBLISH_MODE: now
+          PUBLISH_MODE: schedule
           DEFAULT_TIMES: "19:00,21:00"
