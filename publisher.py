@@ -11,6 +11,10 @@ v3 features
 - Approval flow, duplicate detection (Drive md5), ffprobe validation, Shorts detection
 - Auto thumbnail (non-Shorts), stats at 24h/48h/7d, flop detection + alt title
 - Facebook Reels (optional), token health + alerts, stale-job recovery, dashboard commands
+
+v4.1
+- Own thumbnail: MB_name.jpg/.png next to MB_name.mp4 in INBOX -> YouTube (+ Facebook Reels, best effort)
+- YouTube 'altered/synthetic content' label (channel setting ai_content, or 'ai_content: yes' in the .txt)
 """
 import os, re, sys, json, tempfile, subprocess
 from datetime import datetime, timezone, timedelta
@@ -64,6 +68,8 @@ DRIVE = "https://www.googleapis.com/drive/v3"
 YT_API = "https://www.googleapis.com/youtube/v3"
 DHAKA = timezone(timedelta(hours=6))
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
+IMG_EXT = (".jpg", ".jpeg", ".png")
+YT_THUMB_MAX = 2 * 1024 * 1024   # YouTube thumbnail limit
 CHECKPOINTS = [("24h", 24, 6), ("48h", 48, 6), ("7d", 168, 24)]  # name, hours, grace hours
 
 
@@ -250,6 +256,10 @@ def is_video(f):
     return f.get("mimeType", "").startswith("video/") or f["name"].lower().endswith(VIDEO_EXT)
 
 
+def is_image(f):
+    return f.get("mimeType", "").startswith("image/") or f["name"].lower().endswith(IMG_EXT)
+
+
 def move(fid, src, dst):
     r = requests.patch(f"{DRIVE}/files/{fid}", headers=auth(dr()),
                        params={"addParents": dst, "removeParents": src, "fields": "id"}, timeout=60)
@@ -281,6 +291,41 @@ def get_text(tok, fid):
     return r.content.decode("utf-8", errors="replace")
 
 
+def prep_cover(tok, fid, out):
+    """Download the cover image from Drive; save it as JPEG, at most 1280 px wide and under 2 MB."""
+    src = out + ".src"
+    try:
+        download(tok, fid, src)
+        for q in (3, 6, 10, 15, 22, 31):          # lower quality until it fits
+            if os.path.exists(out):
+                os.remove(out)
+            try:
+                subprocess.run(["ffmpeg", "-y", "-i", src, "-frames:v", "1",
+                                "-vf", "scale='min(1280,iw)':-2", "-q:v", str(q), out],
+                               capture_output=True, timeout=120)
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                return False
+            if os.path.exists(out) and 0 < os.path.getsize(out) <= YT_THUMB_MAX:
+                return True
+        return False
+    finally:
+        if os.path.exists(src):
+            os.remove(src)
+
+
+def get_cover(st):
+    """Prepared cover JPEG path for this video (made once, cached in st), or None."""
+    if st.get("cover") is None and st.get("cover_file") and not st.get("cover_tried"):
+        st["cover_tried"] = True
+        out = os.path.join(tempfile.gettempdir(), "cover.jpg")
+        try:
+            if prep_cover(dr(), st["cover_file"]["id"], out):
+                st["cover"] = out
+        except Exception as e:  # noqa
+            print("cover prepare failed:", e)
+    return st.get("cover")
+
+
 # ---------- YouTube ----------
 def check_yt(r, ok=(200, 201)):
     if r.status_code in ok:
@@ -299,7 +344,7 @@ def check_yt(r, ok=(200, 201)):
     raise RuntimeError(f"YouTube {r.status_code}: {t[:300]}")
 
 
-def yt_upload(tok, path, title, desc, tags, privacy, publish_at):
+def yt_upload(tok, path, title, desc, tags, privacy, publish_at, synthetic=False):
     snippet = {"title": title, "description": desc, "categoryId": "22"}
     if tags:
         snippet["tags"] = tags
@@ -307,12 +352,17 @@ def yt_upload(tok, path, title, desc, tags, privacy, publish_at):
     if publish_at:
         status["privacyStatus"] = "private"  # required for publishAt
         status["publishAt"] = publish_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if synthetic:
+        status["containsSyntheticMedia"] = True      # "altered or synthetic content" label
     size = os.path.getsize(path)
-    r = requests.post(
-        "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
-        headers={**auth(tok), "Content-Type": "application/json; charset=UTF-8",
-                 "X-Upload-Content-Length": str(size), "X-Upload-Content-Type": "video/*"},
-        data=json.dumps({"snippet": snippet, "status": status}), timeout=60)
+    init_url = "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status"
+    hdr = {**auth(tok), "Content-Type": "application/json; charset=UTF-8",
+           "X-Upload-Content-Length": str(size), "X-Upload-Content-Type": "video/*"}
+    r = requests.post(init_url, headers=hdr, data=json.dumps({"snippet": snippet, "status": status}), timeout=60)
+    if r.status_code == 400 and synthetic and "synthetic" in r.text.lower():
+        print("YouTube did not accept containsSyntheticMedia; uploading without the AI label")
+        status.pop("containsSyntheticMedia", None)
+        r = requests.post(init_url, headers=hdr, data=json.dumps({"snippet": snippet, "status": status}), timeout=60)
     check_yt(r, ok=(200,))
     url = r.headers["Location"]
     with open(path, "rb") as f:
@@ -337,6 +387,8 @@ def yt_set_title(tok, yt_id, new_title):
     if not items:
         raise RuntimeError("video not found on YouTube")
     sn = items[0]["snippet"]
+    if "#shorts" in (sn.get("title") or "").lower():
+        new_title = with_shorts_title(new_title)
     body = {"id": yt_id, "snippet": {"title": new_title[:100], "description": sn.get("description", ""),
                                      "categoryId": sn.get("categoryId", "22")}}
     if sn.get("tags"):
@@ -367,14 +419,36 @@ def yt_rt_for(code):
 
 
 # ---------- Facebook Reels (optional, needs Page access token) ----------
+_FB_ME = {}
+
+
+def fb_me(tok):
+    """A Page access token knows its own Page: GET /me returns {id, name}. Cached per token."""
+    if tok in _FB_ME:
+        return _FB_ME[tok]
+    try:
+        r = requests.get(f"https://graph.facebook.com/{FB_VERSION + '/' if FB_VERSION else ''}me",
+                         params={"fields": "id,name", "access_token": tok}, timeout=30)
+        j = r.json()
+        if r.status_code == 200 and j.get("id"):
+            _FB_ME[tok] = {"id": str(j["id"]), "name": j.get("name", "")}
+            return _FB_ME[tok]
+    except Exception as e:  # noqa
+        print("facebook /me failed:", e)
+    return None
+
+
 def fb_creds(ckey):
     ch = CTX["channels"].get(ckey) or {}
     page = ch.get("fb_page_id") or (FB_PAGE_ID if ckey == "DEFAULT" else "")
     tok = FB_TOKENS.get(ckey) or (FB_PAGE_TOKEN if ckey == "DEFAULT" else "")
+    if tok and not page:                 # no Page id saved for the channel: take it from the token
+        me = fb_me(tok)
+        page = me["id"] if me else ""
     return (page, tok) if page and tok else None
 
 
-def fb_reel(page_id, tok, path, caption, when):
+def fb_reel(page_id, tok, path, caption, when, cover=None, warn=print):
     base = f"https://graph.facebook.com/{FB_VERSION + '/' if FB_VERSION else ''}{page_id}/video_reels"
     r = requests.post(base, data={"upload_phase": "start", "access_token": tok}, timeout=60)
     j = r.json()
@@ -395,6 +469,17 @@ def fb_reel(page_id, tok, path, caption, when):
     r3 = requests.post(base, data=data, timeout=120)
     if r3.status_code != 200 or not r3.json().get("success", False):
         raise RuntimeError(f"Facebook finish: {r3.text[:250]}")
+    if cover:                       # best effort: a refused cover must never fail the Reel
+        try:
+            with open(cover, "rb") as cf:
+                r4 = requests.post(
+                    f"https://graph.facebook.com/{FB_VERSION + '/' if FB_VERSION else ''}{vid}/thumbnails",
+                    data={"is_preferred": "true", "access_token": tok},
+                    files={"source": ("cover.jpg", cf, "image/jpeg")}, timeout=120)
+            if r4.status_code != 200 or not r4.json().get("success", False):
+                warn(f"Facebook cover not set: {r4.text[:200]}")
+        except Exception as e:  # noqa
+            warn(f"Facebook cover not set: {str(e)[:200]}")
     return vid
 
 
@@ -419,13 +504,20 @@ def gemini_json(prompt):
         return None
 
 
-def ai_metadata(filename, topic):
+def ai_metadata(filename, topic, tone=""):
     hint = topic or make_title(filename)
+    note = f"Channel tone/notes: \"{str(tone)[:200]}\". " if tone else ""
     return gemini_json(
-        "You write YouTube metadata for a Bengali-language channel. Video topic/file name: "
-        f"\"{hint}\". Return ONLY JSON: {{\"title\": string (Bengali, max 70 chars, catchy, no clickbait lies), "
-        "\"description\": string (2-4 short Bengali lines then 3-5 hashtags), "
-        "\"tags\": array of up to 8 short tags}}.")
+        "You write social-media metadata for a Bengali-language channel. Video topic/file name: "
+        f"\"{hint}\". {note}Return ONLY JSON with these keys: "
+        "\"title\": Bengali, max 70 chars, catchy, no clickbait lies; "
+        "\"description\": YouTube description, 2-4 short Bengali lines, then a final line with 3-5 hashtags "
+        "(mix Bengali and English); "
+        "\"tags\": array of up to 8 short search keywords for YouTube's tag field, no # sign, "
+        "mix Bengali and English; "
+        "\"fb_caption\": caption for Facebook Reels and TikTok: ONE strong Bengali hook line, optionally one more "
+        "short line, then 3-5 hashtags (mix Bengali and English), max 300 chars in total, "
+        "NOT a copy of the YouTube description.")
 
 
 def ai_alt_title(title, desc):
@@ -475,10 +567,67 @@ def clean_tags(tags):
     return out
 
 
+_HT_RE = re.compile(r"#[^\s#]+")
+
+
+def hashtags_from(tags, n=5):
+    out = []
+    for t in tags:
+        h = "#" + re.sub(r"[\s#]+", "", str(t))
+        if len(h) > 1 and h not in out:
+            out.append(h)
+        if len(out) >= n:
+            break
+    return out
+
+
+def trim_hashtags(text, limit=15):
+    """YouTube ignores ALL hashtags when a description has more than 15, so drop the extra ones."""
+    if len(_HT_RE.findall(text)) <= limit:
+        return text
+    seen = [0]
+
+    def sub(m):
+        seen[0] += 1
+        return m.group(0) if seen[0] <= limit else ""
+    return re.sub(r"[ \t]{2,}", " ", _HT_RE.sub(sub, text)).strip()
+
+
+def ensure_hashtags(text, tags, lo=3):
+    """Top up to at least `lo` hashtags (taken from tags) on a new last line."""
+    have = _HT_RE.findall(text)
+    if len(have) >= lo:
+        return text
+    extra = [h for h in hashtags_from(tags, 8) if h not in have][: lo - len(have)]
+    return (text + ("\n" if text else "") + " ".join(extra)).strip() if extra else text
+
+
+def with_shorts_title(title):
+    """Shorts: '#Shorts' must be in the title (kept inside YouTube's 100-char limit)."""
+    if "#shorts" in title.lower():
+        return title
+    return title[:100 - len(" #Shorts")].rstrip() + " #Shorts"
+
+
+def reels_first(caption):
+    """Facebook Reels: '#reels' is the first hashtag of the caption."""
+    cap = re.sub(r"[ \t]*#reels\b", "", caption, flags=re.I).strip()
+    m = _HT_RE.search(cap)
+    if m:
+        return (cap[:m.start()] + "#reels " + cap[m.start():]).strip()
+    return (cap + "\n\n#reels").strip()
+
+
+def short_caption(title, tags):
+    """Short caption for Facebook Reels / TikTok: title + 3-5 hashtags (not the long YouTube description)."""
+    ht = hashtags_from(tags, 5)
+    return (title + ("\n\n" + " ".join(ht) if ht else "")).strip()
+
+
 def parse_meta(text):
     meta, key = {}, None
     for line in text.lstrip("\ufeff").splitlines():
-        m = re.match(r"^\s*(title|description|tags|privacy|time|topic)\s*[:：]\s*(.*)$", line, re.I)
+        m = re.match(r"^\s*(title|description|tags|caption|privacy|time|topic|ai_content)\s*[:：]\s*(.*)$", line, re.I)
         if m:
             key = m.group(1).lower()
             meta[key] = m.group(2).strip()
@@ -663,6 +812,15 @@ def check_tokens():
             alert("error", f"টোকেন অচল: {key}। নতুন Refresh token নিতে হবে।", dedupe_hours=12)
         except Exception as e:  # noqa
             health[key] = {"ok": None, "read": False, "write": False, "scopes": [], "err": str(e)[:100]}
+    for key, tok in FB_TOKENS.items():
+        if not tok:
+            continue
+        me = fb_me(tok)
+        if me:
+            health[f"FB:{key}"] = {"ok": True, "read": True, "write": True, "scopes": [], "page": me["name"]}
+        else:
+            health[f"FB:{key}"] = {"ok": False, "read": False, "write": False, "scopes": []}
+            alert("error", f"Facebook টোকেন অচল: {key}। নতুন Page টোকেন লাগবে।", dedupe_hours=12)
     CTX["health"] = health
     set_setting("token_health", {"at": now_utc().isoformat(), "items": health})
 
@@ -755,6 +913,10 @@ def cmd_retry(video_id):
         if not bad:
             raise RuntimeError("already published")
         move_to(v["drive_file_id"], inbox)
+        base = os.path.splitext(v["file_name"])[0].lower()
+        for x in list_folder(dr(), CTX["folders"]["published"]):      # bring the cover back too
+            if is_image(x) and os.path.splitext(x["name"])[0].lower() == base:
+                move_to(x["id"], inbox)
         sb("PATCH", "ap_publish_jobs", params={"video_id": f"eq.{video_id}", "platform": "in.(facebook,tiktok)",
                                                "status": "eq.failed"},
            json={"status": "pending", "attempts": 0, "error": None, "updated_at": now_utc().isoformat()})
@@ -762,7 +924,7 @@ def cmd_retry(video_id):
     move_to(v["drive_file_id"], inbox)
     base = os.path.splitext(v["file_name"])[0].lower()
     for x in list_folder(dr(), failed):
-        if x["name"].lower().endswith(".txt") and os.path.splitext(x["name"])[0].lower() == base:
+        if (x["name"].lower().endswith(".txt") or is_image(x)) and os.path.splitext(x["name"])[0].lower() == base:
             move_to(x["id"], inbox)
     sb("PATCH", "ap_videos", params={"id": f"eq.{video_id}"},
        json={"status": "inbox", "approval_status": "approved", "note": None})
@@ -793,15 +955,25 @@ def maintenance_due():
 
 
 # ---------- One video ----------
-def build_metadata(f, meta):
+def build_metadata(f, meta, tone=""):
     ai = None
     if not (meta.get("title") and meta.get("description") and meta.get("tags")):
-        ai = ai_metadata(make_title(f["name"]), meta.get("topic"))
+        ai = ai_metadata(make_title(f["name"]), meta.get("topic"), tone)
     ai = ai or {}
     title = clean(meta.get("title") or ai.get("title") or make_title(f["name"]), 100) or "Untitled"
-    desc = clean(meta.get("description") or ai.get("description") or "", 4900)
     raw_tags = _list(meta["tags"]) if meta.get("tags") else _list(ai.get("tags"))
-    return title, desc, clean_tags(raw_tags), bool(ai)
+    tags = clean_tags(raw_tags)
+    desc = clean(meta.get("description") or ai.get("description") or "", 4900)
+    if not meta.get("description"):          # AI-written: make sure 3-5 hashtags end the description
+        desc = ensure_hashtags(desc, tags)
+    desc = trim_hashtags(desc, 15)
+    cap = clean(meta.get("caption") or ai.get("fb_caption") or "", 2000)
+    if cap:
+        if not meta.get("caption"):
+            cap = ensure_hashtags(cap, tags)
+    else:
+        cap = short_caption(title, tags)     # own metadata, no AI caption: short title + hashtags
+    return title, desc, tags, bool(ai), cap
 
 
 # ---------- TikTok (hook: add the Content Posting API call here once credentials exist) ----------
@@ -826,6 +998,17 @@ def extras_due(vid):
     return sb("GET", "ap_publish_jobs", params={
         "video_id": f"eq.{vid}", "platform": "in.(facebook,tiktok)", "status": "eq.pending",
         "select": "id,platform,attempts"})
+
+
+def mark_extras(vid):
+    """Write 'Facebook ✓ · TikTok ✓' into ap_videos.note; never overwrites a different note."""
+    done = {r["platform"] for r in sb("GET", "ap_publish_jobs", params={
+        "video_id": f"eq.{vid}", "platform": "in.(facebook,tiktok)", "status": "eq.done", "select": "platform"})}
+    note = " · ".join(n for p, n in (("facebook", "Facebook ✓"), ("tiktok", "TikTok ✓")) if p in done)
+    cur = sb("GET", "ap_videos", params={"id": f"eq.{vid}", "select": "note"})
+    old = (cur[0].get("note") if cur else "") or ""
+    if note and (not old or "✓" in old):
+        sb_retry("PATCH", "ap_videos", params={"id": f"eq.{vid}"}, json={"note": note})
 
 
 def plan_extras(vid, ckey, info):
@@ -853,7 +1036,7 @@ def run_extras(video, ckey, f, st, title, desc, tags):
     if yt.get("scheduled_at"):
         w = parse_iso(yt["scheduled_at"])
         when = w if w > now_utc() + timedelta(minutes=12) else None
-    caption = video.get("fb_caption") or (title + ("\n\n" + desc if desc else ""))
+    caption = video.get("fb_caption") or short_caption(title, tags)   # short, not the YouTube description
     if not st.get("path"):
         st["path"] = os.path.join(tempfile.gettempdir(), "video.bin")
         download(dr(), f["id"], st["path"])
@@ -871,7 +1054,8 @@ def run_extras(video, ckey, f, st, title, desc, tags):
                 creds = fb_creds(ckey)
                 if not creds:
                     raise RuntimeError("Facebook credentials missing")
-                ext = fb_reel(creds[0], creds[1], st["path"], caption, when)
+                ext = fb_reel(creds[0], creds[1], st["path"], reels_first(caption), when,
+                              cover=get_cover(st), warn=lambda m: log(j["id"], "warn", m))
             else:
                 tok = tt_creds(ckey)
                 if not tok:
@@ -879,6 +1063,10 @@ def run_extras(video, ckey, f, st, title, desc, tags):
                 ext = tt_post(tok, st["path"], caption, when)
             setj(status="done", external_id=str(ext), error=None)
             log(j["id"], "info", f"{p} done: {ext}")
+            try:
+                mark_extras(vid)
+            except Exception as e2:  # noqa
+                print("note update failed:", e2)
         except Exception as e:  # noqa
             msg = str(e)[:300]
             if attempts < MAX_ATTEMPTS:
@@ -898,15 +1086,15 @@ def cleanup_tmp(*paths):
             os.remove(p)
 
 
-def finish_extras(video, f, folders, ckey, move_pair):
+def finish_extras(video, f, folders, ckey, move_pair, cover=None):
     """Video is already on YouTube: retry Facebook/TikTok if due, then move the file."""
     vid = video["id"]
-    st = {"path": None}
+    st = {"path": None, "cover_file": cover}
     try:
         left = run_extras(video, ckey, f, st, clean(video.get("title") or make_title(f["name"]), 100),
-                          video.get("description") or "", [])
+                          video.get("description") or "", clean_tags(_list(video.get("hashtags"))))
     finally:
-        cleanup_tmp(st.get("path"))
+        cleanup_tmp(st.get("path"), st.get("cover"))
     if left:
         return False
     try:
@@ -917,7 +1105,7 @@ def finish_extras(video, f, folders, ckey, move_pair):
 
 
 # ---------- One video ----------
-def handle_video(f, side, folders):
+def handle_video(f, side, folders, cover=None):
     """Return True if a YouTube upload attempt was made."""
     code = channel_of(f["name"])
     ckey = code or "DEFAULT"
@@ -938,12 +1126,17 @@ def handle_video(f, side, folders):
                 move(side["id"], folders["inbox"], dst)
             except Exception as e:  # noqa
                 print("sidecar move failed:", e)
+        if cover:
+            try:
+                move(cover["id"], folders["inbox"], dst)
+            except Exception as e:  # noqa
+                print("cover move failed:", e)
 
     rows = sb("GET", "ap_videos", params={"drive_file_id": f"eq.{f['id']}", "select": "*"})
     if rows:
         video = rows[0]
         if video["status"] == "published":      # YouTube done: finish other platforms / move the file
-            return finish_extras(video, f, folders, ckey, move_pair)
+            return finish_extras(video, f, folders, ckey, move_pair, cover)
         if video["status"] in ("processing", "failed"):
             return False
         if video.get("approval_status") == "rejected":
@@ -973,13 +1166,18 @@ def handle_video(f, side, folders):
                 except Exception as e:  # noqa
                     print("move duplicate failed:", e)
                 return False
-        title, desc, tags, used_ai = build_metadata(f, meta)
+        title, desc, tags, used_ai, fb_cap = build_metadata(f, meta, (ch or {}).get("tone") or "")
         waiting = CFG["require_approval"]
         video = sb("POST", "ap_videos", json={
             "drive_file_id": f["id"], "file_name": f["name"], "title": title, "description": desc,
             "hashtags": ", ".join(tags), "channel_code": ckey, "size_bytes": int(f.get("size") or 0),
             "status": "inbox", "content_hash": md5, "ai_generated": used_ai,
             "approval_status": "waiting" if waiting else "approved"})[0]
+        try:                                   # separate PATCH: a missing fb_caption column must not block the upload
+            sb_retry("PATCH", "ap_videos", params={"id": f"eq.{video['id']}"}, json={"fb_caption": fb_cap})
+            video["fb_caption"] = fb_cap
+        except Exception as e:  # noqa
+            print("fb_caption save failed:", e)
         if waiting:
             alert("info", f"অনুমোদনের অপেক্ষা: {title}")
             return False
@@ -1014,6 +1212,7 @@ def handle_video(f, side, folders):
     thumb = tmp + ".jpg"
     sched_text, is_short, info, when, privacy = "", False, None, None, CFG["privacy"]
     left, yt_id = False, None
+    st = {"path": tmp, "cover_file": cover}
     try:
         privacy, when = resolve_publish(meta, video, ckey, jid, job.get("scheduled_at"))
         if when:
@@ -1031,12 +1230,20 @@ def handle_video(f, side, folders):
                 log(jid, "warn", "video has no audio track")
             if min(info["width"], info["height"]) < 480:
                 log(jid, "warn", f"low resolution {info['width']}x{info['height']}")
+        if is_short:
+            title = with_shorts_title(title)
         if is_short and "shorts" not in f"{title} {desc}".lower():
             desc = (desc + "\n\n#Shorts").strip()
         if is_short and "Shorts" not in tags:
             tags = clean_tags(tags + ["Shorts"])
         log(jid, "info", f"YouTube upload ({'scheduled ' + sched_text if when else privacy}): {title}")
-        yt_id = yt_upload(token(rt), tmp, title, desc, tags, privacy, when)
+        if "ai_content" in meta:                 # .txt wins; otherwise the channel setting
+            ai_flag = str(meta["ai_content"]).strip().lower() in ("1", "yes", "y", "true", "on", "হ্যাঁ")
+        else:
+            ai_flag = bool((ch or {}).get("ai_content"))
+        if ai_flag:
+            log(jid, "info", "AI-content label on")
+        yt_id = yt_upload(token(rt), tmp, title, desc, tags, privacy, when, ai_flag)
     except (QuotaError, AuthError) as e:
         set_job(status="pending", attempts=attempts - 1, error=str(e)[:300])
         set_video(status="inbox")
@@ -1065,20 +1272,25 @@ def handle_video(f, side, folders):
         set_job(status="done", external_id=yt_id, error=None)
         set_video(status="published")
         log(jid, "info", f"done: https://youtu.be/{yt_id}")
-        if info and not is_short and make_thumb(tmp, info["duration"], thumb):
+        pick = get_cover(st)                    # own image from Drive first
+        if cover and not pick:
+            log(jid, "warn", "cover image could not be prepared; using the auto thumbnail")
+        if not pick and info and not is_short and make_thumb(tmp, info["duration"], thumb):
+            pick = thumb
+        if pick:
             try:
-                yt_set_thumb(token(rt), yt_id, thumb)
+                yt_set_thumb(token(rt), yt_id, pick)
                 set_video(thumb_set=True)
             except Exception as e:  # noqa
                 log(jid, "warn", f"thumbnail not set: {str(e)[:200]}")
         try:
             plan_extras(vid, ckey, info)
-            left = run_extras(video, ckey, f, {"path": tmp}, title, desc, tags)
+            left = run_extras(video, ckey, f, st, title, desc, tags)
         except Exception as e:  # noqa
             left = True
             log(jid, "warn", f"other platforms step error: {str(e)[:200]}")
     finally:
-        cleanup_tmp(tmp, thumb)
+        cleanup_tmp(tmp, thumb, st.get("cover"))
 
     if left:
         alert("info", f"✅ YouTube: {title} — বাকি প্ল্যাটফর্ম পরের রানে আবার চেষ্টা হবে।")
@@ -1130,7 +1342,11 @@ def main():
     items = list_folder(dtok, folders["inbox"])
     sidecars = {os.path.splitext(x["name"])[0].lower(): x for x in items if x["name"].lower().endswith(".txt")}
     videos = [x for x in items if is_video(x) and int(x.get("size") or 0) > 0]
-    print(f"INBOX: {len(videos)} videos, {len(sidecars)} metadata files")
+    covers = {}
+    for x in items:
+        if is_image(x) and int(x.get("size") or 0) > 0:
+            covers.setdefault(os.path.splitext(x["name"])[0].lower(), x)
+    print(f"INBOX: {len(videos)} videos, {len(sidecars)} metadata files, {len(covers)} cover images")
 
     per_run = CFG["daily_limit"] if BURST else CFG["max_per_run"]
     budget = min(per_run, max(0, CFG["daily_limit"] - recent_done_count()))
@@ -1151,7 +1367,7 @@ def main():
         elif processed >= budget:
             continue
         try:
-            if handle_video(f, side, folders):
+            if handle_video(f, side, folders, covers.get(os.path.splitext(f["name"])[0].lower())):
                 processed += 1
         except StopRun:
             break
