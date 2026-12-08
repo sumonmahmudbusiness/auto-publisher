@@ -3,6 +3,11 @@ on:
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
+    inputs:
+      burst:
+        description: "Upload everything in INBOX now (up to the daily limit)"
+        type: boolean
+        default: false
 concurrency:
   group: publish
   cancel-in-progress: false
@@ -35,6 +40,7 @@ jobs:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
           FB_TOKENS: ${{ secrets.FB_TOKENS }}
+          BURST: ${{ github.event.inputs.burst }}
           YT_PRIVACY: unlisted
           PUBLISH_MODE: now
           DEFAULT_TIMES: "19:00,21:00"
