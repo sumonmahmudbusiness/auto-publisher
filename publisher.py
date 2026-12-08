@@ -1,6 +1,8 @@
 """
-Auto Publisher v3
-Google Drive 01_INBOX -> YouTube (+ Facebook Reels), tracked in Supabase.
+Auto Publisher v4
+Google Drive 01_INBOX -> YouTube + Facebook Reels (+ TikTok hook), tracked in Supabase.
+One file in Drive goes to every platform automatically; each platform has its own job,
+so a platform is never uploaded twice and a failed platform is retried on its own.
 Control panel: dashboard.html (phone). No Telegram.
 
 v3 features
@@ -38,6 +40,12 @@ for _k, _v in os.environ.items():
     if _m and _v.strip():
         YT_TOKENS[_m.group(1)] = _v.strip()
 FB_TOKENS = _json_env("FB_TOKENS")        # {"MB": "<page access token>"}
+# per-channel secrets: FB_PAGE_TOKEN_MB, FB_PAGE_TOKEN_KK ... (override the JSON above)
+for _k, _v in os.environ.items():
+    _m = re.match(r"^FB_PAGE_TOKEN_([A-Z]{2,3})$", _k)
+    if _m and _v.strip():
+        FB_TOKENS[_m.group(1)] = _v.strip()
+TT_TOKENS = _json_env("TT_TOKENS")        # {"MB": "<access token>"}  (filled when the TikTok API is set up)
 FB_PAGE_ID = os.environ.get("FB_PAGE_ID", "")
 FB_PAGE_TOKEN = os.environ.get("FB_PAGE_TOKEN", "")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
@@ -79,6 +87,7 @@ DEFAULTS = {
     "auto_retitle": False,
     "flop_views": 50,
     "fb_enabled": True,
+    "tiktok_enabled": False,
 }
 CFG = dict(DEFAULTS)
 CTX = {"channels": {}, "hour_avg": {}, "samples": 0, "folders": {}, "health": {}}
@@ -429,14 +438,25 @@ def ai_alt_title(title, desc):
 
 
 # ---------- Metadata, channel, schedule ----------
+_CH_RE = re.compile(r"^([A-Z]{2,3})([_\-\s]+)")
+
+
 def channel_of(filename):
-    m = re.match(r"^([A-Z]{2,3})_", filename)
-    return m.group(1) if m else None
+    """'MB_name', 'MB-name' or 'MB name' -> 'MB'. Only the underscore form is trusted blindly;
+    the other two need a channel we actually know (so 'ABC news' is not read as channel ABC)."""
+    m = _CH_RE.match(filename)
+    if not m:
+        return None
+    code, sep = m.groups()
+    if "_" in sep or code in CTX["channels"] or code in YT_TOKENS:
+        return code
+    return None
 
 
 def make_title(filename):
     name = os.path.splitext(filename)[0]
-    name = re.sub(r"^[A-Z]{2,3}_", "", name)
+    if channel_of(filename):
+        name = _CH_RE.sub("", name, count=1)
     name = name.replace("_", " ").replace("<", "").replace(">", "").strip()
     return (name or "Untitled")[:100]
 
@@ -727,9 +747,18 @@ def cmd_retry(video_id):
     if not rows:
         raise RuntimeError("video not found")
     v = rows[0]
-    if v["status"] == "published":
-        raise RuntimeError("already published")
     inbox, failed = CTX["folders"]["inbox"], CTX["folders"]["failed"]
+    if v["status"] == "published":
+        # YouTube is done; only a failed Facebook/TikTok step can be retried
+        bad = sb("GET", "ap_publish_jobs", params={"video_id": f"eq.{video_id}", "platform": "in.(facebook,tiktok)",
+                                                   "status": "eq.failed", "select": "id"})
+        if not bad:
+            raise RuntimeError("already published")
+        move_to(v["drive_file_id"], inbox)
+        sb("PATCH", "ap_publish_jobs", params={"video_id": f"eq.{video_id}", "platform": "in.(facebook,tiktok)",
+                                               "status": "eq.failed"},
+           json={"status": "pending", "attempts": 0, "error": None, "updated_at": now_utc().isoformat()})
+        return
     move_to(v["drive_file_id"], inbox)
     base = os.path.splitext(v["file_name"])[0].lower()
     for x in list_folder(dr(), failed):
@@ -737,7 +766,8 @@ def cmd_retry(video_id):
             move_to(x["id"], inbox)
     sb("PATCH", "ap_videos", params={"id": f"eq.{video_id}"},
        json={"status": "inbox", "approval_status": "approved", "note": None})
-    sb("PATCH", "ap_publish_jobs", params={"video_id": f"eq.{video_id}", "platform": "eq.youtube"},
+    sb("PATCH", "ap_publish_jobs", params={"video_id": f"eq.{video_id}", "platform": "in.(youtube,facebook,tiktok)",
+                                           "status": "neq.done"},
        json={"status": "pending", "attempts": 0, "error": None, "updated_at": now_utc().isoformat()})
 
 
@@ -766,7 +796,7 @@ def maintenance_due():
 def build_metadata(f, meta):
     ai = None
     if not (meta.get("title") and meta.get("description") and meta.get("tags")):
-        ai = ai_metadata(f["name"], meta.get("topic"))
+        ai = ai_metadata(make_title(f["name"]), meta.get("topic"))
     ai = ai or {}
     title = clean(meta.get("title") or ai.get("title") or make_title(f["name"]), 100) or "Untitled"
     desc = clean(meta.get("description") or ai.get("description") or "", 4900)
@@ -774,8 +804,121 @@ def build_metadata(f, meta):
     return title, desc, clean_tags(raw_tags), bool(ai)
 
 
+# ---------- TikTok (hook: add the Content Posting API call here once credentials exist) ----------
+def tt_creds(ckey):
+    return TT_TOKENS.get(ckey) or None
+
+
+def tt_post(tok, path, caption, when):
+    raise RuntimeError("TikTok API is not set up yet")
+
+
+# ---------- Extra platforms (Facebook / TikTok): one job per video per platform ----------
+def job_for(vid, platform):
+    rows = sb("GET", "ap_publish_jobs", params={
+        "video_id": f"eq.{vid}", "platform": f"eq.{platform}",
+        "select": "id,status,attempts,scheduled_at,external_id"})
+    return rows[0] if rows else None
+
+
+def extras_due(vid):
+    """Facebook/TikTok jobs that still need an attempt (pending = not done, not given up)."""
+    return sb("GET", "ap_publish_jobs", params={
+        "video_id": f"eq.{vid}", "platform": "in.(facebook,tiktok)", "status": "eq.pending",
+        "select": "id,platform,attempts"})
+
+
+def plan_extras(vid, ckey, info):
+    """Create the pending jobs right after YouTube succeeded, so a crash cannot lose a platform."""
+    want = []
+    if (CFG["fb_enabled"] and fb_creds(ckey) and info
+            and info["height"] >= info["width"] and info["duration"] <= REELS_MAX_SEC):
+        want.append("facebook")
+    if CFG["tiktok_enabled"] and tt_creds(ckey):
+        want.append("tiktok")
+    for p in want:
+        if not job_for(vid, p):
+            sb("POST", "ap_publish_jobs", json={"video_id": vid, "platform": p})
+
+
+def run_extras(video, ckey, f, st, title, desc, tags):
+    """Try every due Facebook/TikTok job once. st = {'path': downloaded file or None}.
+    Returns True when something is still waiting for a later run."""
+    vid = video["id"]
+    due = extras_due(vid)
+    if not due:
+        return False
+    yt = job_for(vid, "youtube") or {}
+    when = None
+    if yt.get("scheduled_at"):
+        w = parse_iso(yt["scheduled_at"])
+        when = w if w > now_utc() + timedelta(minutes=12) else None
+    caption = video.get("fb_caption") or (title + ("\n\n" + desc if desc else ""))
+    if not st.get("path"):
+        st["path"] = os.path.join(tempfile.gettempdir(), "video.bin")
+        download(dr(), f["id"], st["path"])
+    still = False
+    for j in due:
+        p, attempts = j["platform"], (j.get("attempts") or 0) + 1
+
+        def setj(**kw):
+            kw["updated_at"] = now_utc().isoformat()
+            sb_retry("PATCH", "ap_publish_jobs", params={"id": f"eq.{j['id']}"}, json=kw)
+
+        setj(status="running", attempts=attempts)
+        try:
+            if p == "facebook":
+                creds = fb_creds(ckey)
+                if not creds:
+                    raise RuntimeError("Facebook credentials missing")
+                ext = fb_reel(creds[0], creds[1], st["path"], caption, when)
+            else:
+                tok = tt_creds(ckey)
+                if not tok:
+                    raise RuntimeError("TikTok credentials missing")
+                ext = tt_post(tok, st["path"], caption, when)
+            setj(status="done", external_id=str(ext), error=None)
+            log(j["id"], "info", f"{p} done: {ext}")
+        except Exception as e:  # noqa
+            msg = str(e)[:300]
+            if attempts < MAX_ATTEMPTS:
+                setj(status="pending", error=msg)
+                log(j["id"], "warn", f"{p} failed, will retry ({attempts}/{MAX_ATTEMPTS}): {msg}")
+                still = True
+            else:
+                setj(status="failed", error=msg)
+                log(j["id"], "warn", f"{p} gave up: {msg}")
+                alert("warn", f"{p} ব্যর্থ: {title} — {msg[:150]}")
+    return still
+
+
+def cleanup_tmp(*paths):
+    for p in paths:
+        if p and os.path.exists(p):
+            os.remove(p)
+
+
+def finish_extras(video, f, folders, ckey, move_pair):
+    """Video is already on YouTube: retry Facebook/TikTok if due, then move the file."""
+    vid = video["id"]
+    st = {"path": None}
+    try:
+        left = run_extras(video, ckey, f, st, clean(video.get("title") or make_title(f["name"]), 100),
+                          video.get("description") or "", [])
+    finally:
+        cleanup_tmp(st.get("path"))
+    if left:
+        return False
+    try:
+        move_pair(folders["published"])
+    except Exception as e:  # noqa
+        print("reconcile move failed:", e)
+    return False
+
+
+# ---------- One video ----------
 def handle_video(f, side, folders):
-    """Return True if an upload attempt was made."""
+    """Return True if a YouTube upload attempt was made."""
     code = channel_of(f["name"])
     ckey = code or "DEFAULT"
     ch = CTX["channels"].get(ckey)
@@ -799,12 +942,8 @@ def handle_video(f, side, folders):
     rows = sb("GET", "ap_videos", params={"drive_file_id": f"eq.{f['id']}", "select": "*"})
     if rows:
         video = rows[0]
-        if video["status"] == "published":      # succeeded before but file did not move: fix now
-            try:
-                move_pair(folders["published"])
-            except Exception as e:  # noqa
-                print("reconcile move failed:", e)
-            return False
+        if video["status"] == "published":      # YouTube done: finish other platforms / move the file
+            return finish_extras(video, f, folders, ckey, move_pair)
         if video["status"] in ("processing", "failed"):
             return False
         if video.get("approval_status") == "rejected":
@@ -820,8 +959,9 @@ def handle_video(f, side, folders):
     else:
         md5 = f.get("md5Checksum")
         if md5:
-            dup = sb("GET", "ap_videos", params={"content_hash": f"eq.{md5}", "status": "neq.failed",
-                                                 "select": "id,title", "limit": 1})
+            # same video + same channel is a duplicate; the same video for another channel is fine
+            dup = sb("GET", "ap_videos", params={"content_hash": f"eq.{md5}", "channel_code": f"eq.{ckey}",
+                                                 "status": "neq.failed", "select": "id,title", "limit": 1})
             if dup:
                 sb("POST", "ap_videos", json={
                     "drive_file_id": f["id"], "file_name": f["name"], "title": make_title(f["name"]),
@@ -873,6 +1013,7 @@ def handle_video(f, side, folders):
     tmp = os.path.join(tempfile.gettempdir(), "video.bin")
     thumb = tmp + ".jpg"
     sched_text, is_short, info, when, privacy = "", False, None, None, CFG["privacy"]
+    left, yt_id = False, None
     try:
         privacy, when = resolve_publish(meta, video, ckey, jid, job.get("scheduled_at"))
         if when:
@@ -931,45 +1072,27 @@ def handle_video(f, side, folders):
             except Exception as e:  # noqa
                 log(jid, "warn", f"thumbnail not set: {str(e)[:200]}")
         try:
-            post_facebook(video, ckey, tmp, info, title, desc, tags, when)
+            plan_extras(vid, ckey, info)
+            left = run_extras(video, ckey, f, {"path": tmp}, title, desc, tags)
         except Exception as e:  # noqa
-            log(jid, "warn", f"facebook step error: {str(e)[:200]}")
+            left = True
+            log(jid, "warn", f"other platforms step error: {str(e)[:200]}")
     finally:
-        for p in (tmp, thumb):
-            if os.path.exists(p):
-                os.remove(p)
+        cleanup_tmp(tmp, thumb)
 
+    if left:
+        alert("info", f"✅ YouTube: {title} — বাকি প্ল্যাটফর্ম পরের রানে আবার চেষ্টা হবে।")
+        return True
     try:
         move_pair(folders["published"])
     except Exception as e:  # noqa
         print("move to PUBLISHED failed (will retry next run):", e)
-    alert("info", f"✅ {title} — " + (f"শিডিউল {sched_text}" if sched_text else privacy) + f" — https://youtu.be/{yt_id}")
+    done = [r["platform"] for r in sb("GET", "ap_publish_jobs", params={
+        "video_id": f"eq.{vid}", "status": "eq.done", "select": "platform"})]
+    names = {"youtube": "YouTube", "facebook": "Facebook", "tiktok": "TikTok"}
+    alert("info", f"✅ {title} — " + (f"শিডিউল {sched_text}" if sched_text else privacy)
+          + " — " + ", ".join(names.get(p, p) for p in done) + f" — https://youtu.be/{yt_id}")
     return True
-
-
-def post_facebook(video, ckey, path, info, title, desc, tags, when):
-    if not CFG["fb_enabled"]:
-        return
-    creds = fb_creds(ckey)
-    if not creds or not info or not (info["height"] >= info["width"] and info["duration"] <= REELS_MAX_SEC):
-        return
-    vid = video["id"]
-    caption = video.get("fb_caption") or (title + ("\n\n" + desc if desc else ""))
-    existing = sb("GET", "ap_publish_jobs", params={"video_id": f"eq.{vid}", "platform": "eq.facebook",
-                                                    "select": "id,status"})
-    if existing and existing[0]["status"] == "done":
-        return
-    job = existing[0] if existing else sb("POST", "ap_publish_jobs", json={"video_id": vid, "platform": "facebook"})[0]
-    try:
-        fb_id = fb_reel(creds[0], creds[1], path, caption, when)
-        sb("PATCH", "ap_publish_jobs", params={"id": f"eq.{job['id']}"},
-           json={"status": "done", "external_id": fb_id, "error": None, "updated_at": now_utc().isoformat()})
-        log(job["id"], "info", f"Facebook Reel: {fb_id}")
-    except Exception as e:  # noqa
-        sb("PATCH", "ap_publish_jobs", params={"id": f"eq.{job['id']}"},
-           json={"status": "failed", "error": str(e)[:300], "updated_at": now_utc().isoformat()})
-        log(job["id"], "warn", f"Facebook failed: {str(e)[:300]}")
-        alert("warn", f"Facebook Reel ব্যর্থ: {title} — {str(e)[:150]}")
 
 
 def main():
