@@ -1,54 +1,98 @@
 """
-Auto Publisher v2
-Google Drive 01_INBOX -> YouTube, tracked in Supabase.
+Auto Publisher v3
+Google Drive 01_INBOX -> YouTube (+ Facebook Reels), tracked in Supabase.
+Control panel: dashboard.html (phone). No Telegram.
 
-নতুন কী: মেটাডেটা .txt, চ্যানেল-কোড (BB_, MB_ ...), স্মার্ট শিডিউল (Asia/Dhaka),
-অটো রিট্রাই, দৈনিক কোটা গার্ড, আটকে থাকা কাজ উদ্ধার, Telegram নোটিফিকেশন।
+v3 features
+- AI title/description/tags (Gemini), metadata .txt, channel codes, per-channel times
+- Smart schedule (Asia/Dhaka), best-time ranking from own stats, daily quota guard
+- Approval flow, duplicate detection (Drive md5), ffprobe validation, Shorts detection
+- Auto thumbnail (non-Shorts), stats at 24h/48h/7d, flop detection + alt title
+- Facebook Reels (optional), token health + alerts, stale-job recovery, dashboard commands
 """
-import os, re, sys, json, tempfile
+import os, re, sys, json, tempfile, subprocess
 from datetime import datetime, timezone, timedelta
 import requests
 
-# ---------- কনফিগ (Secrets / env) ----------
+# ---------- Secrets / env ----------
 SB_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SB_KEY = os.environ["SUPABASE_SERVICE_KEY"]
 CID = os.environ["GOOGLE_CLIENT_ID"]
 CSEC = os.environ["GOOGLE_CLIENT_SECRET"]
 DR_RT = os.environ["DRIVE_REFRESH_TOKEN"]
 YT_DEFAULT_RT = os.environ.get("YT_REFRESH_TOKEN_1", "")
-try:
-    YT_TOKENS = json.loads(os.environ.get("YT_TOKENS") or "{}")  # {"MB": "1//0...", "BB": "..."}
-except ValueError:
-    YT_TOKENS = {}
-# আলাদা Secret-ও চলবে: YT_REFRESH_MB, YT_REFRESH_KK ... (শেষের অংশ = ফাইলের কোড)
-for _k, _v in os.environ.items():
-    if _k.startswith("YT_REFRESH_") and _k != "YT_REFRESH_TOKEN_1" and _v.strip():
-        YT_TOKENS[_k[len("YT_REFRESH_"):].upper()] = _v.strip()
 
-DEFAULT_PRIVACY = os.environ.get("YT_PRIVACY", "private")      # private | unlisted | public
-PUBLISH_MODE = os.environ.get("PUBLISH_MODE", "now")           # now | schedule
-DEFAULT_TIMES = [t.strip() for t in os.environ.get("DEFAULT_TIMES", "19:00,21:00").split(",") if t.strip()]
-DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT", "6"))          # YouTube কোটা অনুযায়ী ২৪ ঘণ্টায় সর্বোচ্চ
-MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN", "1"))
+
+def _json_env(name):
+    try:
+        v = json.loads(os.environ.get(name) or "{}")
+        return v if isinstance(v, dict) else {}
+    except ValueError:
+        return {}
+
+
+YT_TOKENS = _json_env("YT_TOKENS")        # {"MB": "1//0...", "BB": "..."}
+# per-channel secrets: YT_REFRESH_MB, YT_REFRESH_KK ... (override the JSON above)
+for _k, _v in os.environ.items():
+    _m = re.match(r"^YT_REFRESH_([A-Z]{2,3})$", _k)
+    if _m and _v.strip():
+        YT_TOKENS[_m.group(1)] = _v.strip()
+FB_TOKENS = _json_env("FB_TOKENS")        # {"MB": "<page access token>"}
+FB_PAGE_ID = os.environ.get("FB_PAGE_ID", "")
+FB_PAGE_TOKEN = os.environ.get("FB_PAGE_TOKEN", "")
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+FB_VERSION = os.environ.get("FB_GRAPH_VERSION", "")   # empty = unversioned
+
 MAX_ATTEMPTS = 3
-MIN_AGE_MIN = 5            # ফাইল শেষ বদলানোর পর এত মিনিট না গেলে ধরব না
+MIN_AGE_MIN = 5              # file must be unchanged this long before we touch it
 STALE_RUNNING_HOURS = 2
+SHORTS_MAX_SEC = 180
+REELS_MAX_SEC = 90
+MAINTENANCE_EVERY_MIN = 55   # stats / token checks run at most this often
 
 DRIVE = "https://www.googleapis.com/drive/v3"
+YT_API = "https://www.googleapis.com/youtube/v3"
 DHAKA = timezone(timedelta(hours=6))
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
+CHECKPOINTS = [("24h", 24, 6), ("48h", 48, 6), ("7d", 168, 24)]  # name, hours, grace hours
+
+
+def _list(v):
+    if isinstance(v, str):
+        v = v.split(",")
+    return [str(x).strip() for x in (v or []) if str(x).strip()]
+
+
+# Defaults (env), overridden by ap_settings rows (editable from dashboard)
+DEFAULTS = {
+    "paused": False,
+    "privacy": os.environ.get("YT_PRIVACY", "private"),
+    "publish_mode": os.environ.get("PUBLISH_MODE", "now"),
+    "default_times": _list(os.environ.get("DEFAULT_TIMES", "19:00,21:00")),
+    "daily_limit": int(os.environ.get("DAILY_LIMIT", "6")),
+    "max_per_run": int(os.environ.get("MAX_PER_RUN", "1")),
+    "require_approval": os.environ.get("REQUIRE_APPROVAL", "false").lower() == "true",
+    "ai_enabled": True,
+    "best_time": True,
+    "auto_retitle": False,
+    "flop_views": 50,
+    "fb_enabled": True,
+}
+CFG = dict(DEFAULTS)
+CTX = {"channels": {}, "hour_avg": {}, "samples": 0, "folders": {}, "health": {}}
 
 
 class AuthError(Exception):
-    """টোকেন/অনুমতির সমস্যা — ভিডিওর দোষ নয়, রান থামবে।"""
+    """Token/permission problem: not the video's fault, stop the run."""
 
 
 class QuotaError(Exception):
-    """YouTube কোটা শেষ — কাল আবার চেষ্টা।"""
+    """YouTube quota exhausted: try again later."""
 
 
 class Transient(Exception):
-    """সাময়িক সমস্যা (৫xx, নেটওয়ার্ক) — আবার চেষ্টা করা যাবে।"""
+    """Temporary problem (5xx, network): retry later."""
 
 
 class StopRun(Exception):
@@ -56,8 +100,9 @@ class StopRun(Exception):
 
 
 # ---------- Supabase ----------
-def sb(method, path, **kw):
-    h = {"apikey": SB_KEY, "Content-Type": "application/json", "Prefer": "return=representation"}
+def sb(method, path, prefer="return=representation", **kw):
+    h = {"apikey": SB_KEY, "Authorization": f"Bearer {SB_KEY}",
+         "Content-Type": "application/json", "Prefer": prefer}
     r = requests.request(method, f"{SB_URL}/rest/v1/{path}", headers=h, timeout=60, **kw)
     if r.status_code >= 300:
         raise RuntimeError(f"Supabase {r.status_code}: {r.text[:300]}")
@@ -66,7 +111,7 @@ def sb(method, path, **kw):
 
 def sb_retry(method, path, tries=3, **kw):
     last = None
-    for i in range(tries):
+    for _ in range(tries):
         try:
             return sb(method, path, **kw)
         except Exception as e:  # noqa
@@ -78,6 +123,41 @@ def now_utc():
     return datetime.now(timezone.utc)
 
 
+def parse_iso(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def set_setting(key, value):
+    sb("POST", "ap_settings?on_conflict=key", prefer="resolution=merge-duplicates,return=minimal",
+       json={"key": key, "value": value, "updated_at": now_utc().isoformat()})
+
+
+def get_setting(key):
+    rows = sb("GET", "ap_settings", params={"key": f"eq.{key}", "select": "value"})
+    return rows[0]["value"] if rows else None
+
+
+def coerce(key, val):
+    d = DEFAULTS[key]
+    try:
+        if isinstance(d, bool):
+            return val if isinstance(val, bool) else str(val).lower() in ("true", "1", "yes")
+        if isinstance(d, int):
+            return int(val)
+        if isinstance(d, list):
+            return _list(val)
+        return str(val)
+    except (ValueError, TypeError):
+        return d
+
+
+def load_settings():
+    CFG.update(DEFAULTS)
+    for r in sb("GET", "ap_settings", params={"select": "key,value"}):
+        if r["key"] in DEFAULTS and r["value"] is not None:
+            CFG[r["key"]] = coerce(r["key"], r["value"])
+
+
 def log(job_id, level, msg):
     print(f"[{level}] {msg}")
     try:
@@ -86,29 +166,40 @@ def log(job_id, level, msg):
         print("log failed:", e)
 
 
-def notify(msg):
-    tok = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat = os.environ.get("TELEGRAM_CHAT_ID")
-    if not (tok and chat):
-        return
+def alert(level, msg, dedupe_hours=0):
+    """Shown on the phone dashboard (replaces Telegram)."""
+    print(f"[ALERT {level}] {msg}")
     try:
-        requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
-                      data={"chat_id": chat, "text": msg[:3500]}, timeout=20)
+        if dedupe_hours:
+            since = (now_utc() - timedelta(hours=dedupe_hours)).isoformat()
+            dup = sb("GET", "ap_alerts", params={"message": f"eq.{msg[:1000]}",
+                                                 "created_at": f"gte.{since}", "select": "id", "limit": 1})
+            if dup:
+                return
+        sb("POST", "ap_alerts", json={"level": level, "message": msg[:1000]})
     except Exception as e:  # noqa
-        print("telegram failed:", e)
+        print("alert failed:", e)
 
 
 # ---------- Google ----------
+_tok_cache = {}
+
+
 def token(refresh_token):
+    c = _tok_cache.get(refresh_token)
+    if c and c[1] > now_utc() + timedelta(seconds=120):
+        return c[0]
     r = requests.post("https://oauth2.googleapis.com/token", data={
         "client_id": CID, "client_secret": CSEC,
         "refresh_token": refresh_token, "grant_type": "refresh_token"}, timeout=60)
     if r.status_code != 200:
         body = r.text[:200]
         if "invalid_grant" in body or r.status_code in (400, 401):
-            raise AuthError(f"Google টোকেন অচল/মেয়াদোত্তীর্ণ ({r.status_code})")
+            raise AuthError(f"Google token invalid/expired ({r.status_code})")
         raise Transient(f"Google token {r.status_code}")
-    return r.json()["access_token"]
+    j = r.json()
+    _tok_cache[refresh_token] = (j["access_token"], now_utc() + timedelta(seconds=int(j.get("expires_in", 3000))))
+    return j["access_token"]
 
 
 def dr():
@@ -129,11 +220,11 @@ def find_folder(tok, name):
     return files[0]["id"]
 
 
-def list_inbox(tok, inbox_id):
+def list_folder(tok, folder_id):
     out, page = [], None
     while True:
-        params = {"q": f"'{inbox_id}' in parents and trashed=false", "orderBy": "createdTime",
-                  "pageSize": 100, "fields": "nextPageToken,files(id,name,size,mimeType,modifiedTime)"}
+        params = {"q": f"'{folder_id}' in parents and trashed=false", "orderBy": "createdTime", "pageSize": 100,
+                  "fields": "nextPageToken,files(id,name,size,mimeType,modifiedTime,md5Checksum)"}
         if page:
             params["pageToken"] = page
         r = requests.get(f"{DRIVE}/files", headers=auth(tok), params=params, timeout=60)
@@ -146,12 +237,22 @@ def list_inbox(tok, inbox_id):
 
 
 def is_video(f):
-    return (f.get("mimeType", "").startswith("video/") or f["name"].lower().endswith(VIDEO_EXT))
+    return f.get("mimeType", "").startswith("video/") or f["name"].lower().endswith(VIDEO_EXT)
 
 
 def move(fid, src, dst):
     r = requests.patch(f"{DRIVE}/files/{fid}", headers=auth(dr()),
                        params={"addParents": dst, "removeParents": src, "fields": "id"}, timeout=60)
+    r.raise_for_status()
+
+
+def move_to(fid, dst):
+    """Move wherever the file currently is."""
+    r = requests.get(f"{DRIVE}/files/{fid}", headers=auth(dr()), params={"fields": "parents"}, timeout=60)
+    r.raise_for_status()
+    parents = ",".join(r.json().get("parents", []))
+    r = requests.patch(f"{DRIVE}/files/{fid}", headers=auth(dr()),
+                       params={"addParents": dst, "removeParents": parents, "fields": "id"}, timeout=60)
     r.raise_for_status()
 
 
@@ -176,11 +277,13 @@ def check_yt(r, ok=(200, 201)):
         return
     t = r.text
     if r.status_code == 403 and "quotaExceeded" in t:
-        raise QuotaError("YouTube কোটা শেষ")
+        raise QuotaError("YouTube quota exhausted")
     if "uploadLimitExceeded" in t:
-        raise QuotaError("YouTube আপলোড সীমা শেষ")
+        raise QuotaError("YouTube upload limit reached")
     if r.status_code == 401:
-        raise AuthError("YouTube অনুমতি অচল (401)")
+        raise AuthError("YouTube authorization invalid (401)")
+    if r.status_code == 403 and "insufficient" in t.lower():
+        raise RuntimeError("token lacks required YouTube scope")
     if r.status_code >= 500 or r.status_code == 429:
         raise Transient(f"YouTube {r.status_code}")
     raise RuntimeError(f"YouTube {r.status_code}: {t[:300]}")
@@ -192,7 +295,7 @@ def yt_upload(tok, path, title, desc, tags, privacy, publish_at):
         snippet["tags"] = tags
     status = {"privacyStatus": privacy, "selfDeclaredMadeForKids": False}
     if publish_at:
-        status["privacyStatus"] = "private"  # publishAt-এর জন্য বাধ্যতামূলক
+        status["privacyStatus"] = "private"  # required for publishAt
         status["publishAt"] = publish_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     size = os.path.getsize(path)
     r = requests.post(
@@ -209,7 +312,122 @@ def yt_upload(tok, path, title, desc, tags, privacy, publish_at):
     return r2.json()["id"]
 
 
-# ---------- মেটাডেটা, চ্যানেল, শিডিউল ----------
+def yt_set_thumb(tok, yt_id, img_path):
+    with open(img_path, "rb") as f:
+        r = requests.post(
+            f"https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={yt_id}&uploadType=media",
+            headers={**auth(tok), "Content-Type": "image/jpeg"}, data=f.read(), timeout=120)
+    check_yt(r)
+
+
+def yt_set_title(tok, yt_id, new_title):
+    r = requests.get(f"{YT_API}/videos", headers=auth(tok), params={"part": "snippet", "id": yt_id}, timeout=60)
+    check_yt(r)
+    items = r.json().get("items", [])
+    if not items:
+        raise RuntimeError("video not found on YouTube")
+    sn = items[0]["snippet"]
+    body = {"id": yt_id, "snippet": {"title": new_title[:100], "description": sn.get("description", ""),
+                                     "categoryId": sn.get("categoryId", "22")}}
+    if sn.get("tags"):
+        body["snippet"]["tags"] = sn["tags"]
+    r = requests.put(f"{YT_API}/videos?part=snippet", headers={**auth(tok), "Content-Type": "application/json"},
+                     data=json.dumps(body), timeout=60)
+    check_yt(r)
+
+
+def yt_stats(tok, ids):
+    out = {}
+    for i in range(0, len(ids), 50):
+        chunk = ids[i:i + 50]
+        r = requests.get(f"{YT_API}/videos", headers=auth(tok),
+                         params={"part": "statistics", "id": ",".join(chunk)}, timeout=60)
+        check_yt(r)
+        for it in r.json().get("items", []):
+            s = it.get("statistics", {})
+            out[it["id"]] = (int(s.get("viewCount", 0)), int(s.get("likeCount", 0)), int(s.get("commentCount", 0)))
+    return out
+
+
+def yt_rt_for(code):
+    rt = YT_DEFAULT_RT if code in (None, "DEFAULT") else YT_TOKENS.get(code)
+    if not rt:
+        raise RuntimeError(f"no YouTube token set for channel '{code}' (YT_TOKENS)")
+    return rt
+
+
+# ---------- Facebook Reels (optional, needs Page access token) ----------
+def fb_creds(ckey):
+    ch = CTX["channels"].get(ckey) or {}
+    page = ch.get("fb_page_id") or (FB_PAGE_ID if ckey == "DEFAULT" else "")
+    tok = FB_TOKENS.get(ckey) or (FB_PAGE_TOKEN if ckey == "DEFAULT" else "")
+    return (page, tok) if page and tok else None
+
+
+def fb_reel(page_id, tok, path, caption, when):
+    base = f"https://graph.facebook.com/{FB_VERSION + '/' if FB_VERSION else ''}{page_id}/video_reels"
+    r = requests.post(base, data={"upload_phase": "start", "access_token": tok}, timeout=60)
+    j = r.json()
+    if r.status_code != 200 or "video_id" not in j:
+        raise RuntimeError(f"Facebook start: {str(j)[:250]}")
+    vid, up = j["video_id"], j["upload_url"]
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        r2 = requests.post(up, headers={"Authorization": f"OAuth {tok}", "offset": "0", "file_size": str(size)},
+                           data=f, timeout=3600)
+    if r2.status_code != 200 or not r2.json().get("success"):
+        raise RuntimeError(f"Facebook upload: {r2.text[:250]}")
+    data = {"upload_phase": "finish", "video_id": vid, "access_token": tok, "description": caption[:2000]}
+    if when:
+        data.update(video_state="SCHEDULED", scheduled_publish_time=int(when.timestamp()))
+    else:
+        data["video_state"] = "PUBLISHED"
+    r3 = requests.post(base, data=data, timeout=120)
+    if r3.status_code != 200 or not r3.json().get("success", False):
+        raise RuntimeError(f"Facebook finish: {r3.text[:250]}")
+    return vid
+
+
+# ---------- AI (Gemini) ----------
+def gemini_json(prompt):
+    if not (GEMINI_KEY and CFG["ai_enabled"]):
+        return None
+    try:
+        r = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+            params={"key": GEMINI_KEY},
+            json={"contents": [{"parts": [{"text": prompt}]}],
+                  "generationConfig": {"responseMimeType": "application/json", "temperature": 0.8}},
+            timeout=60)
+        r.raise_for_status()
+        txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        txt = re.sub(r"^```(?:json)?|```$", "", txt.strip(), flags=re.M).strip()
+        j = json.loads(txt)
+        return j if isinstance(j, dict) else None
+    except Exception as e:  # noqa
+        print("AI failed:", e)
+        return None
+
+
+def ai_metadata(filename, topic):
+    hint = topic or make_title(filename)
+    return gemini_json(
+        "You write YouTube metadata for a Bengali-language channel. Video topic/file name: "
+        f"\"{hint}\". Return ONLY JSON: {{\"title\": string (Bengali, max 70 chars, catchy, no clickbait lies), "
+        "\"description\": string (2-4 short Bengali lines then 3-5 hashtags), "
+        "\"tags\": array of up to 8 short tags}}.")
+
+
+def ai_alt_title(title, desc):
+    j = gemini_json(
+        f"This YouTube video got few views. Current title: \"{title}\". Description: \"{(desc or '')[:300]}\". "
+        "Write ONE better alternative title in the same language, max 70 chars, honest and curiosity-driven. "
+        "Return ONLY JSON: {\"title\": string}.")
+    t = (j or {}).get("title")
+    return str(t).strip()[:100] if t else None
+
+
+# ---------- Metadata, channel, schedule ----------
 def channel_of(filename):
     m = re.match(r"^([A-Z]{2,3})_", filename)
     return m.group(1) if m else None
@@ -222,10 +440,24 @@ def make_title(filename):
     return (name or "Untitled")[:100]
 
 
+def clean(s, n):
+    return (s or "").replace("<", "").replace(">", "").strip()[:n]
+
+
+def clean_tags(tags):
+    out, total = [], 0
+    for t in tags:
+        t = clean(str(t).lstrip("#"), 40)
+        if t and total + len(t) + 1 <= 450 and t not in out:
+            out.append(t)
+            total += len(t) + 1
+    return out
+
+
 def parse_meta(text):
     meta, key = {}, None
     for line in text.lstrip("\ufeff").splitlines():
-        m = re.match(r"^\s*(title|description|tags|privacy|time)\s*[:：]\s*(.*)$", line, re.I)
+        m = re.match(r"^\s*(title|description|tags|privacy|time|topic)\s*[:：]\s*(.*)$", line, re.I)
         if m:
             key = m.group(1).lower()
             meta[key] = m.group(2).strip()
@@ -235,68 +467,138 @@ def parse_meta(text):
 
 
 def parse_local(s):
-    """'2026-12-10 19:00' (বাংলাদেশ সময়) -> UTC datetime"""
+    """'2026-12-10 19:00' (Bangladesh time) -> UTC datetime"""
     for fmt in ("%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M"):
         try:
             return datetime.strptime(s.strip(), fmt).replace(tzinfo=DHAKA).astimezone(timezone.utc)
         except ValueError:
             continue
-    raise ValueError(f"time ফরম্যাট ভুল: '{s}' (লিখুন: 2026-12-10 19:00)")
+    raise ValueError(f"bad time format: '{s}' (use: 2026-12-10 19:00)")
 
 
 def iso_min(dt):
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M")
 
 
-def parse_iso(s):
-    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+def valid_times(times):
+    out = []
+    for t in times:
+        m = re.match(r"^(\d{1,2}):(\d{2})$", t.strip())
+        if m and int(m.group(1)) < 24 and int(m.group(2)) < 60:
+            out.append(f"{int(m.group(1)):02d}:{m.group(2)}")
+    return out
+
+
+def rank_times(times):
+    """Order slot times by average 48h views per publish hour (needs >= 6 samples)."""
+    avg, n = CTX["hour_avg"], CTX["samples"]
+    if not CFG["best_time"] or n < 6 or not avg:
+        return times
+    overall = sum(avg.values()) / len(avg)
+    return sorted(times, key=lambda t: -avg.get(int(t.split(":")[0]), overall))
+
+
+def slot_times(ckey):
+    ch = CTX["channels"].get(ckey) or {}
+    times = valid_times(ch.get("publish_times") or []) or valid_times(CFG["default_times"]) or ["19:00"]
+    return rank_times(times)
 
 
 def next_free_slot(ckey, jid):
     now = now_utc()
     rows = sb("GET", "ap_publish_jobs", params={
         "select": "id,scheduled_at,ap_videos!inner(channel_code)",
+        "platform": "eq.youtube",
         "ap_videos.channel_code": f"eq.{ckey}",
         "scheduled_at": f"gte.{now.isoformat()}",
         "status": "in.(pending,running,done)"})
-    taken = {iso_min(parse_iso(r["scheduled_at"])) for r in rows
-             if r["id"] != jid and r.get("scheduled_at")}
+    taken = {iso_min(parse_iso(r["scheduled_at"])) for r in rows if r["id"] != jid and r.get("scheduled_at")}
     base = now.astimezone(DHAKA).date()
+    times = slot_times(ckey)
     for d in range(0, 90):
         day = base + timedelta(days=d)
-        for t in sorted(DEFAULT_TIMES):
+        for t in times:
             hh, mm = map(int, t.split(":"))
             dt = datetime(day.year, day.month, day.day, hh, mm, tzinfo=DHAKA).astimezone(timezone.utc)
             if dt > now + timedelta(minutes=20) and iso_min(dt) not in taken:
                 return dt
-    raise RuntimeError("আগামী ৯০ দিনে খালি স্লট নেই")
+    raise RuntimeError("no free slot in the next 90 days")
 
 
-def resolve_publish(meta, ckey, jid, existing_sched):
-    privacy = (meta.get("privacy") or DEFAULT_PRIVACY).lower()
+def resolve_publish(meta, video, ckey, jid, existing_sched):
+    privacy = (meta.get("privacy") or CFG["privacy"]).lower()
     if privacy not in ("private", "unlisted", "public"):
-        privacy = DEFAULT_PRIVACY
+        privacy = CFG["privacy"] if CFG["privacy"] in ("private", "unlisted", "public") else "private"
     now = now_utc()
-    when = None
+    cand = []
+    if video.get("want_time"):
+        cand.append(parse_iso(video["want_time"]))          # dashboard override first
     if meta.get("time"):
-        when = parse_local(meta["time"])
-    elif existing_sched and parse_iso(existing_sched) > now + timedelta(minutes=10):
-        when = parse_iso(existing_sched)
-    elif PUBLISH_MODE == "schedule":
+        cand.append(parse_local(meta["time"]))
+    if existing_sched:
+        cand.append(parse_iso(existing_sched))
+    when = next((c for c in cand if c > now + timedelta(minutes=10)), None)
+    if when is None and not cand and CFG["publish_mode"] == "schedule":
         when = next_free_slot(ckey, jid)
     if when and when > now + timedelta(minutes=10):
         return "private", when
     return privacy, None
 
 
-def yt_rt_for(code):
-    rt = YT_DEFAULT_RT if code is None else YT_TOKENS.get(code)
-    if not rt:
-        raise RuntimeError(f"চ্যানেল '{code}' এর টোকেন সেট করা নেই (YT_TOKENS)")
-    return rt
+# ---------- Media checks ----------
+def probe(path):
+    try:
+        p = subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
+                            path], capture_output=True, text=True, timeout=180)
+    except FileNotFoundError:
+        return None
+    if p.returncode != 0:
+        raise RuntimeError("video file is corrupt or unreadable")
+    j = json.loads(p.stdout or "{}")
+    streams = j.get("streams", [])
+    v = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if not v:
+        raise RuntimeError("file has no video stream")
+    w, h = int(v.get("width") or 0), int(v.get("height") or 0)
+    rot = 0
+    try:
+        rot = int(float((v.get("tags") or {}).get("rotate", 0)))
+    except (ValueError, TypeError):
+        pass
+    for sd in v.get("side_data_list") or []:
+        if "rotation" in sd:
+            rot = int(float(sd["rotation"]))
+    if abs(rot) % 180 == 90:
+        w, h = h, w
+    dur = float((j.get("format") or {}).get("duration") or v.get("duration") or 0)
+    if dur <= 0:
+        raise RuntimeError("video duration is zero")
+    return {"duration": dur, "width": w, "height": h,
+            "audio": any(s.get("codec_type") == "audio" for s in streams)}
 
 
-# ---------- রক্ষণাবেক্ষণ ----------
+def make_thumb(path, dur, out):
+    try:
+        subprocess.run(["ffmpeg", "-y", "-ss", str(max(1.0, dur * 0.3)), "-i", path, "-frames:v", "1",
+                        "-vf", "scale=1280:-2", "-q:v", "3", out],
+                       capture_output=True, timeout=120)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+    return os.path.exists(out) and os.path.getsize(out) > 0
+
+
+# ---------- Maintenance ----------
+def load_ctx():
+    CTX["channels"] = {c["code"]: c for c in sb("GET", "ap_channels", params={"select": "*"})}
+    rows = sb("GET", "ap_stats", params={"select": "publish_hour,views", "checkpoint": "eq.48h", "limit": 500})
+    by = {}
+    for r in rows:
+        if r.get("publish_hour") is not None and r.get("views") is not None:
+            by.setdefault(r["publish_hour"], []).append(r["views"])
+    CTX["hour_avg"] = {h: sum(v) / len(v) for h, v in by.items()}
+    CTX["samples"] = len(rows)
+
+
 def recover_stale():
     cutoff = (now_utc() - timedelta(hours=STALE_RUNNING_HOURS)).isoformat()
     rows = sb("GET", "ap_publish_jobs", params={
@@ -304,9 +606,9 @@ def recover_stale():
     for r in rows:
         sb("PATCH", "ap_publish_jobs", params={"id": f"eq.{r['id']}"}, json={
             "status": "failed", "updated_at": now_utc().isoformat(),
-            "error": "রান মাঝপথে থেমে গিয়েছিল। YouTube Studio-তে ভিডিও আছে কি না দেখে হাতে ঠিক করুন।"})
+            "error": "run stopped midway; check YouTube Studio for a duplicate before retrying"})
         sb("PATCH", "ap_videos", params={"id": f"eq.{r['video_id']}"}, json={"status": "failed"})
-        notify("⚠️ একটি কাজ আটকে ছিল, ব্যর্থ চিহ্নিত করেছি। YouTube Studio-তে ডুপ্লিকেট আছে কি না দেখুন।")
+        alert("warn", "একটি কাজ আটকে ছিল, ব্যর্থ চিহ্নিত করা হয়েছে। রিট্রাইয়ের আগে YouTube Studio-তে ডুপ্লিকেট আছে কিনা দেখুন।")
 
 
 def recent_done_count():
@@ -316,17 +618,174 @@ def recent_done_count():
     return len(rows)
 
 
-# ---------- একটি ভিডিও প্রক্রিয়া ----------
+def scope_caps(scopes):
+    short = {s.rsplit("/", 1)[-1] for s in scopes}
+    full = bool(short & {"youtube", "youtube.force-ssl"})
+    return {"read": full or "youtube.readonly" in short, "write": full}
+
+
+def check_tokens():
+    health = {}
+    items = [("DRIVE", DR_RT)]
+    if YT_DEFAULT_RT:
+        items.append(("DEFAULT", YT_DEFAULT_RT))
+    items += [(k, v) for k, v in YT_TOKENS.items() if v]
+    for key, rt in items:
+        try:
+            at = token(rt)
+            info = requests.get("https://oauth2.googleapis.com/tokeninfo", params={"access_token": at},
+                                timeout=30).json()
+            scopes = (info.get("scope") or "").split()
+            health[key] = {"ok": True, **scope_caps(scopes), "scopes": [s.rsplit("/", 1)[-1] for s in scopes]}
+        except AuthError:
+            health[key] = {"ok": False, "read": False, "write": False, "scopes": []}
+            alert("error", f"টোকেন অচল: {key}। নতুন Refresh token নিতে হবে।", dedupe_hours=12)
+        except Exception as e:  # noqa
+            health[key] = {"ok": None, "read": False, "write": False, "scopes": [], "err": str(e)[:100]}
+    CTX["health"] = health
+    set_setting("token_health", {"at": now_utc().isoformat(), "items": health})
+
+
+def collect_stats():
+    rows = sb("GET", "ap_publish_jobs", params={
+        "select": "video_id,external_id,scheduled_at,updated_at,ap_videos!inner(id,title,channel_code,alt_title)",
+        "platform": "eq.youtube", "status": "eq.done", "external_id": "not.is.null",
+        "order": "updated_at.desc", "limit": 100})
+    have = {(r["video_id"], r["checkpoint"]) for r in
+            sb("GET", "ap_stats", params={"select": "video_id,checkpoint", "limit": 1000})}
+    now = now_utc()
+    due = {}
+    for r in rows:
+        pub = parse_iso(r["scheduled_at"] or r["updated_at"])
+        for name, hrs, grace in CHECKPOINTS:
+            t = pub + timedelta(hours=hrs)
+            if now >= t and now - t <= timedelta(hours=grace) and (r["video_id"], name) not in have:
+                code = r["ap_videos"].get("channel_code") or "DEFAULT"
+                due.setdefault(code, []).append((r, name, pub))
+    for code, items in due.items():
+        if CTX["health"].get(code, {}).get("read") is False:
+            continue                                     # token has no read scope: skip quietly
+        try:
+            tok = token(yt_rt_for(code))
+            stats = yt_stats(tok, list({i[0]["external_id"] for i in items}))
+        except Exception as e:  # noqa
+            print("stats skipped:", code, e)
+            continue
+        for r, name, pub in items:
+            s = stats.get(r["external_id"])
+            if not s:
+                continue
+            sb("POST", "ap_stats?on_conflict=video_id,checkpoint",
+               prefer="resolution=ignore-duplicates,return=minimal",
+               json={"video_id": r["video_id"], "youtube_id": r["external_id"], "checkpoint": name,
+                     "views": s[0], "likes": s[1], "comments": s[2],
+                     "publish_hour": pub.astimezone(DHAKA).hour})
+            if name == "48h" and s[0] < CFG["flop_views"] and not r["ap_videos"].get("alt_title"):
+                handle_flop(r, s[0], code)
+
+
+def handle_flop(r, views, code):
+    v = r["ap_videos"]
+    full = sb("GET", "ap_videos", params={"id": f"eq.{v['id']}", "select": "title,description"})[0]
+    alt = ai_alt_title(full["title"], full.get("description"))
+    if not alt:
+        alert("warn", f"কম ভিউ ({views}): {full['title']}")
+        return
+    sb("PATCH", "ap_videos", params={"id": f"eq.{v['id']}"}, json={"alt_title": alt})
+    applied = ""
+    if CFG["auto_retitle"] and CTX["health"].get(code, {}).get("write"):
+        try:
+            yt_set_title(token(yt_rt_for(code)), r["external_id"], alt)
+            sb("PATCH", "ap_videos", params={"id": f"eq.{v['id']}"}, json={"title": alt, "alt_title": None})
+            applied = " (টাইটেল বদলানো হয়েছে)"
+        except Exception as e:  # noqa
+            print("auto retitle failed:", e)
+    alert("warn", f"কম ভিউ ({views}): {full['title']} → বিকল্প টাইটেল: {alt}{applied}")
+
+
+def process_commands():
+    cmds = sb("GET", "ap_commands", params={"status": "eq.pending", "order": "created_at.asc", "limit": 20})
+    for c in cmds:
+        res, st = "ok", "done"
+        try:
+            if c["cmd"] == "retry":
+                cmd_retry(c["video_id"])
+            elif c["cmd"] == "apply_title":
+                cmd_apply_title(c["video_id"], (c.get("payload") or {}).get("title"))
+            else:
+                raise RuntimeError("unknown command")
+        except Exception as e:  # noqa
+            st, res = "error", str(e)[:300]
+            alert("error", f"কমান্ড ব্যর্থ ({c['cmd']}): {res}")
+        sb("PATCH", "ap_commands", params={"id": f"eq.{c['id']}"},
+           json={"status": st, "result": res, "done_at": now_utc().isoformat()})
+
+
+def cmd_retry(video_id):
+    rows = sb("GET", "ap_videos", params={"id": f"eq.{video_id}", "select": "*"})
+    if not rows:
+        raise RuntimeError("video not found")
+    v = rows[0]
+    if v["status"] == "published":
+        raise RuntimeError("already published")
+    inbox, failed = CTX["folders"]["inbox"], CTX["folders"]["failed"]
+    move_to(v["drive_file_id"], inbox)
+    base = os.path.splitext(v["file_name"])[0].lower()
+    for x in list_folder(dr(), failed):
+        if x["name"].lower().endswith(".txt") and os.path.splitext(x["name"])[0].lower() == base:
+            move_to(x["id"], inbox)
+    sb("PATCH", "ap_videos", params={"id": f"eq.{video_id}"},
+       json={"status": "inbox", "approval_status": "approved", "note": None})
+    sb("PATCH", "ap_publish_jobs", params={"video_id": f"eq.{video_id}", "platform": "eq.youtube"},
+       json={"status": "pending", "attempts": 0, "error": None, "updated_at": now_utc().isoformat()})
+
+
+def cmd_apply_title(video_id, title):
+    v = sb("GET", "ap_videos", params={"id": f"eq.{video_id}", "select": "*"})[0]
+    new = (title or v.get("alt_title") or "").strip()
+    if not new:
+        raise RuntimeError("no title provided")
+    job = sb("GET", "ap_publish_jobs", params={"video_id": f"eq.{video_id}", "platform": "eq.youtube",
+                                               "status": "eq.done", "select": "external_id"})
+    if not job or not job[0].get("external_id"):
+        raise RuntimeError("video not on YouTube yet")
+    yt_set_title(token(yt_rt_for(v.get("channel_code"))), job[0]["external_id"], new)
+    sb("PATCH", "ap_videos", params={"id": f"eq.{video_id}"}, json={"title": new[:100], "alt_title": None})
+
+
+def maintenance_due():
+    last = get_setting("last_maintenance")
+    try:
+        return not last or now_utc() - parse_iso(last["at"]) >= timedelta(minutes=MAINTENANCE_EVERY_MIN)
+    except Exception:  # noqa
+        return True
+
+
+# ---------- One video ----------
+def build_metadata(f, meta):
+    ai = None
+    if not (meta.get("title") and meta.get("description") and meta.get("tags")):
+        ai = ai_metadata(f["name"], meta.get("topic"))
+    ai = ai or {}
+    title = clean(meta.get("title") or ai.get("title") or make_title(f["name"]), 100) or "Untitled"
+    desc = clean(meta.get("description") or ai.get("description") or "", 4900)
+    raw_tags = _list(meta["tags"]) if meta.get("tags") else _list(ai.get("tags"))
+    return title, desc, clean_tags(raw_tags), bool(ai)
+
+
 def handle_video(f, side, folders):
-    """True ফেরত দিলে ধরা হবে একটি আপলোড-চেষ্টা হয়েছে।"""
+    """Return True if an upload attempt was made."""
     code = channel_of(f["name"])
     ckey = code or "DEFAULT"
+    ch = CTX["channels"].get(ckey)
+    if ch and ch.get("active") is False:
+        return False
     meta = {}
     if side:
         try:
             meta = parse_meta(get_text(dr(), side["id"]))
         except Exception as e:  # noqa
-            print("মেটাডেটা পড়া যায়নি:", e)
+            print("metadata read failed:", e)
 
     def move_pair(dst):
         move(f["id"], folders["inbox"], dst)
@@ -336,13 +795,10 @@ def handle_video(f, side, folders):
             except Exception as e:  # noqa
                 print("sidecar move failed:", e)
 
-    rows = sb("GET", "ap_videos", params={"drive_file_id": f"eq.{f['id']}", "select": "id,status"})
-    title = (meta.get("title") or make_title(f["name"]))[:100].replace("<", "").replace(">", "")
-    tags = [t.strip().lstrip("#") for t in meta.get("tags", "").split(",") if t.strip()]
-    desc = meta.get("description", "")
+    rows = sb("GET", "ap_videos", params={"drive_file_id": f"eq.{f['id']}", "select": "*"})
     if rows:
         video = rows[0]
-        if video["status"] == "published":  # আগে সফল, কিন্তু ফাইল সরেনি — এবার সরাই
+        if video["status"] == "published":      # succeeded before but file did not move: fix now
             try:
                 move_pair(folders["published"])
             except Exception as e:  # noqa
@@ -350,12 +806,47 @@ def handle_video(f, side, folders):
             return False
         if video["status"] in ("processing", "failed"):
             return False
+        if video.get("approval_status") == "rejected":
+            sb("PATCH", "ap_videos", params={"id": f"eq.{video['id']}"},
+               json={"status": "failed", "note": "rejected from dashboard"})
+            try:
+                move_pair(folders["failed"])
+            except Exception as e:  # noqa
+                print("move rejected failed:", e)
+            return False
+        if video.get("approval_status") == "waiting":
+            return False
     else:
+        md5 = f.get("md5Checksum")
+        if md5:
+            dup = sb("GET", "ap_videos", params={"content_hash": f"eq.{md5}", "status": "neq.failed",
+                                                 "select": "id,title", "limit": 1})
+            if dup:
+                sb("POST", "ap_videos", json={
+                    "drive_file_id": f["id"], "file_name": f["name"], "title": make_title(f["name"]),
+                    "channel_code": ckey, "size_bytes": int(f.get("size") or 0), "status": "failed",
+                    "content_hash": md5, "note": f"duplicate of: {dup[0]['title']}"})
+                alert("warn", f"ডুপ্লিকেট ভিডিও আটকানো হয়েছে: {f['name']} (আগের: {dup[0]['title']})")
+                try:
+                    move_pair(folders["failed"])
+                except Exception as e:  # noqa
+                    print("move duplicate failed:", e)
+                return False
+        title, desc, tags, used_ai = build_metadata(f, meta)
+        waiting = CFG["require_approval"]
         video = sb("POST", "ap_videos", json={
-            "drive_file_id": f["id"], "file_name": f["name"], "title": title,
-            "description": desc, "hashtags": ", ".join(tags), "channel_code": ckey,
-            "size_bytes": int(f.get("size") or 0), "status": "inbox"})[0]
+            "drive_file_id": f["id"], "file_name": f["name"], "title": title, "description": desc,
+            "hashtags": ", ".join(tags), "channel_code": ckey, "size_bytes": int(f.get("size") or 0),
+            "status": "inbox", "content_hash": md5, "ai_generated": used_ai,
+            "approval_status": "waiting" if waiting else "approved"})[0]
+        if waiting:
+            alert("info", f"অনুমোদনের অপেক্ষা: {title}")
+            return False
+
     vid = video["id"]
+    title = clean(video.get("title") or make_title(f["name"]), 100)
+    desc = video.get("description") or ""
+    tags = clean_tags(_list(video.get("hashtags")))
 
     jobs = sb("GET", "ap_publish_jobs", params={
         "video_id": f"eq.{vid}", "platform": "eq.youtube", "select": "id,status,attempts,scheduled_at"})
@@ -372,95 +863,163 @@ def handle_video(f, side, folders):
         kw["updated_at"] = now_utc().isoformat()
         sb_retry("PATCH", "ap_publish_jobs", params={"id": f"eq.{jid}"}, json=kw)
 
-    def set_video(status):
-        sb_retry("PATCH", "ap_videos", params={"id": f"eq.{vid}"}, json={"status": status})
+    def set_video(**kw):
+        sb_retry("PATCH", "ap_videos", params={"id": f"eq.{vid}"}, json=kw)
 
-    # ডুপ্লিকেট ঠেকাতে আপলোডের আগেই 'running'
-    set_job(status="running", attempts=attempts)
-    set_video("processing")
+    set_job(status="running", attempts=attempts)     # before upload: prevents duplicates
+    set_video(status="processing")
 
     tmp = os.path.join(tempfile.gettempdir(), "video.bin")
-    sched_text = ""
+    thumb = tmp + ".jpg"
+    sched_text, is_short, info, when, privacy = "", False, None, None, CFG["privacy"]
     try:
-        privacy, when = resolve_publish(meta, ckey, jid, job.get("scheduled_at"))
+        privacy, when = resolve_publish(meta, video, ckey, jid, job.get("scheduled_at"))
         if when:
             set_job(scheduled_at=when.isoformat())
             sched_text = when.astimezone(DHAKA).strftime("%Y-%m-%d %H:%M")
         rt = yt_rt_for(code)
-        log(jid, "info", f"ডাউনলোড: {f['name']}")
+        log(jid, "info", f"download: {f['name']}")
         download(dr(), f["id"], tmp)
-        log(jid, "info", f"YouTube-এ আপলোড ({'শিডিউল ' + sched_text if when else privacy}): {title}")
+        info = probe(tmp)
+        if info:
+            is_short = info["duration"] <= SHORTS_MAX_SEC and info["height"] >= info["width"]
+            set_video(is_short=is_short, duration_sec=round(info["duration"], 1),
+                      width=info["width"], height=info["height"])
+            if not info["audio"]:
+                log(jid, "warn", "video has no audio track")
+            if min(info["width"], info["height"]) < 480:
+                log(jid, "warn", f"low resolution {info['width']}x{info['height']}")
+        if is_short and "shorts" not in f"{title} {desc}".lower():
+            desc = (desc + "\n\n#Shorts").strip()
+        if is_short and "Shorts" not in tags:
+            tags = clean_tags(tags + ["Shorts"])
+        log(jid, "info", f"YouTube upload ({'scheduled ' + sched_text if when else privacy}): {title}")
         yt_id = yt_upload(token(rt), tmp, title, desc, tags, privacy, when)
     except (QuotaError, AuthError) as e:
         set_job(status="pending", attempts=attempts - 1, error=str(e)[:300])
-        set_video("inbox")
+        set_video(status="inbox")
         log(jid, "warn", str(e))
-        notify(f"⚠️ {e}\nভিডিও: {title}\nফাইল INBOX-এই আছে, সমস্যা মিটলে নিজে থেকে চলবে।")
+        alert("error", f"{e} — ভিডিও INBOX-এ আছে, সমস্যা মিটলে নিজে থেকে চলবে। ({title})", dedupe_hours=6)
         raise StopRun()
     except Exception as e:  # noqa
         transient = isinstance(e, (Transient, requests.RequestException))
         msg = str(e)[:500]
         if transient and attempts < MAX_ATTEMPTS:
             set_job(status="pending", error=msg)
-            set_video("inbox")
-            log(jid, "warn", f"সাময়িক সমস্যা, পরের রানে আবার চেষ্টা ({attempts}/{MAX_ATTEMPTS}): {msg}")
+            set_video(status="inbox")
+            log(jid, "warn", f"temporary problem, retry next run ({attempts}/{MAX_ATTEMPTS}): {msg}")
             return True
         set_job(status="failed", error=msg)
-        set_video("failed")
+        set_video(status="failed", note=msg[:200])
         log(jid, "error", msg)
-        notify(f"❌ ব্যর্থ: {title}\n{msg}")
+        alert("error", f"ব্যর্থ: {title} — {msg}")
         try:
             move_pair(folders["failed"])
         except Exception as e2:  # noqa
             print("move to FAILED failed:", e2)
         return True
+    else:
+        # success: record first, then non-fatal extras while the file is still on disk
+        set_job(status="done", external_id=yt_id, error=None)
+        set_video(status="published")
+        log(jid, "info", f"done: https://youtu.be/{yt_id}")
+        if info and not is_short and make_thumb(tmp, info["duration"], thumb):
+            try:
+                yt_set_thumb(token(rt), yt_id, thumb)
+                set_video(thumb_set=True)
+            except Exception as e:  # noqa
+                log(jid, "warn", f"thumbnail not set: {str(e)[:200]}")
+        try:
+            post_facebook(video, ckey, tmp, info, title, desc, tags, when)
+        except Exception as e:  # noqa
+            log(jid, "warn", f"facebook step error: {str(e)[:200]}")
     finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+        for p in (tmp, thumb):
+            if os.path.exists(p):
+                os.remove(p)
 
-    # সফল
-    set_job(status="done", external_id=yt_id, error=None)
-    set_video("published")
-    log(jid, "info", f"সম্পন্ন: https://youtu.be/{yt_id}")
     try:
         move_pair(folders["published"])
     except Exception as e:  # noqa
-        print("move to PUBLISHED failed (পরের রানে আবার চেষ্টা):", e)
-    notify(f"✅ {title}\n{'শিডিউল: ' + sched_text + ' (ঢাকা)' if sched_text else 'আপলোড: ' + privacy}\n"
-           f"চ্যানেল: {ckey}\nhttps://youtu.be/{yt_id}")
+        print("move to PUBLISHED failed (will retry next run):", e)
+    alert("info", f"✅ {title} — " + (f"শিডিউল {sched_text}" if sched_text else privacy) + f" — https://youtu.be/{yt_id}")
     return True
 
 
+def post_facebook(video, ckey, path, info, title, desc, tags, when):
+    if not CFG["fb_enabled"]:
+        return
+    creds = fb_creds(ckey)
+    if not creds or not info or not (info["height"] >= info["width"] and info["duration"] <= REELS_MAX_SEC):
+        return
+    vid = video["id"]
+    caption = video.get("fb_caption") or (title + ("\n\n" + desc if desc else ""))
+    existing = sb("GET", "ap_publish_jobs", params={"video_id": f"eq.{vid}", "platform": "eq.facebook",
+                                                    "select": "id,status"})
+    if existing and existing[0]["status"] == "done":
+        return
+    job = existing[0] if existing else sb("POST", "ap_publish_jobs", json={"video_id": vid, "platform": "facebook"})[0]
+    try:
+        fb_id = fb_reel(creds[0], creds[1], path, caption, when)
+        sb("PATCH", "ap_publish_jobs", params={"id": f"eq.{job['id']}"},
+           json={"status": "done", "external_id": fb_id, "error": None, "updated_at": now_utc().isoformat()})
+        log(job["id"], "info", f"Facebook Reel: {fb_id}")
+    except Exception as e:  # noqa
+        sb("PATCH", "ap_publish_jobs", params={"id": f"eq.{job['id']}"},
+           json={"status": "failed", "error": str(e)[:300], "updated_at": now_utc().isoformat()})
+        log(job["id"], "warn", f"Facebook failed: {str(e)[:300]}")
+        alert("warn", f"Facebook Reel ব্যর্থ: {title} — {str(e)[:150]}")
+
+
 def main():
-    paused = sb("GET", "ap_settings", params={"key": "eq.paused", "select": "value"})
-    if paused and paused[0]["value"] is True:
+    load_settings()
+    if CFG["paused"]:
         print("Automation paused.")
         return
 
-    recover_stale()
     dtok = dr()
     folders = {"inbox": find_folder(dtok, "01_INBOX"),
                "published": find_folder(dtok, "04_PUBLISHED"),
                "failed": find_folder(dtok, "05_FAILED")}
-    items = list_inbox(dtok, folders["inbox"])
-    sidecars = {os.path.splitext(x["name"])[0].lower(): x
-                for x in items if x["name"].lower().endswith(".txt")}
-    videos = [x for x in items if is_video(x) and int(x.get("size") or 0) > 0]
-    print(f"INBOX: {len(videos)} ভিডিও, {len(sidecars)} মেটাডেটা ফাইল")
+    CTX["folders"] = folders
+    load_ctx()
 
-    budget = min(MAX_PER_RUN, max(0, DAILY_LIMIT - recent_done_count()))
+    for step in (process_commands, recover_stale):
+        try:
+            step()
+        except Exception as e:  # noqa
+            print(f"{step.__name__} error:", e)
+    if maintenance_due():
+        for step in (check_tokens, collect_stats):
+            try:
+                step()
+            except Exception as e:  # noqa
+                print(f"{step.__name__} error:", e)
+        try:
+            load_ctx()
+            set_setting("last_maintenance", {"at": now_utc().isoformat()})
+        except Exception as e:  # noqa
+            print("maintenance mark error:", e)
+    else:
+        CTX["health"] = (get_setting("token_health") or {}).get("items", {})
+
+    items = list_folder(dtok, folders["inbox"])
+    sidecars = {os.path.splitext(x["name"])[0].lower(): x for x in items if x["name"].lower().endswith(".txt")}
+    videos = [x for x in items if is_video(x) and int(x.get("size") or 0) > 0]
+    print(f"INBOX: {len(videos)} videos, {len(sidecars)} metadata files")
+
+    budget = min(CFG["max_per_run"], max(0, CFG["daily_limit"] - recent_done_count()))
     if budget == 0:
-        print("দৈনিক সীমা পূর্ণ; আজ আর নয়।")
+        print("daily limit reached; nothing new today.")
     processed, had_error = 0, False
 
     for f in videos:
-        mod = parse_iso(f["modifiedTime"])
-        if now_utc() - mod < timedelta(minutes=MIN_AGE_MIN):
-            print(f"অপেক্ষা (এখনও নতুন): {f['name']}")
+        if now_utc() - parse_iso(f["modifiedTime"]) < timedelta(minutes=MIN_AGE_MIN):
+            print(f"waiting (still new): {f['name']}")
             continue
         side = sidecars.get(os.path.splitext(f["name"])[0].lower())
         if budget == 0:
-            # সীমা পূর্ণ হলেও আগে-সফল ফাইল সরানোর কাজ করতে দিই
+            # limit reached: still allow moving already-published files
             rows = sb("GET", "ap_videos", params={"drive_file_id": f"eq.{f['id']}", "select": "status"})
             if not (rows and rows[0]["status"] == "published"):
                 continue
@@ -473,8 +1032,8 @@ def main():
             break
         except Exception as e:  # noqa
             had_error = True
-            print("অপ্রত্যাশিত ত্রুটি:", e)
-            notify(f"❌ অপ্রত্যাশিত ত্রুটি: {str(e)[:300]}")
+            print("unexpected error:", e)
+            alert("error", f"অপ্রত্যাশিত ত্রুটি: {str(e)[:300]}")
 
     if had_error:
         sys.exit(1)
@@ -484,6 +1043,6 @@ if __name__ == "__main__":
     try:
         main()
     except AuthError as e:
-        notify(f"⚠️ {e}\nনতুন Refresh token নিতে হবে।")
+        alert("error", f"{e} — নতুন Refresh token নিতে হবে।", dedupe_hours=6)
         print(e)
         sys.exit(1)
