@@ -44,6 +44,7 @@ GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 FB_VERSION = os.environ.get("FB_GRAPH_VERSION", "")   # empty = unversioned
 
+BURST = os.environ.get("BURST", "").lower() == "true"   # dashboard "run all now": ignore per-run cap
 MAX_ATTEMPTS = 3
 MIN_AGE_MIN = 5              # file must be unchanged this long before we touch it
 STALE_RUNNING_HOURS = 2
@@ -1008,7 +1009,8 @@ def main():
     videos = [x for x in items if is_video(x) and int(x.get("size") or 0) > 0]
     print(f"INBOX: {len(videos)} videos, {len(sidecars)} metadata files")
 
-    budget = min(CFG["max_per_run"], max(0, CFG["daily_limit"] - recent_done_count()))
+    per_run = CFG["daily_limit"] if BURST else CFG["max_per_run"]
+    budget = min(per_run, max(0, CFG["daily_limit"] - recent_done_count()))
     if budget == 0:
         print("daily limit reached; nothing new today.")
     processed, had_error = 0, False
