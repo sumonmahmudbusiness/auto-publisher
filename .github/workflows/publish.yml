@@ -22,7 +22,6 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
-          YT_REFRESH_TOKEN_1: ${{ secrets.YT_REFRESH_TOKEN_1 }}
           DRIVE_REFRESH_TOKEN: ${{ secrets.DRIVE_REFRESH_TOKEN }}
           YT_TOKENS: ${{ secrets.YT_TOKENS }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -30,3 +29,8 @@ jobs:
           YT_PRIVACY: unlisted
           PUBLISH_MODE: now
           DEFAULT_TIMES: "19:00,21:00"
+          YT_REFRESH_MB: ${{ secrets.YT_REFRESH_MB }}
+          YT_REFRESH_KK: ${{ secrets.YT_REFRESH_KK }}
+          YT_REFRESH_BB: ${{ secrets.YT_REFRESH_BB }}
+          YT_REFRESH_OC: ${{ secrets.YT_REFRESH_OC }}
+          YT_REFRESH_TS: ${{ secrets.YT_REFRESH_TS }}
