@@ -20,6 +20,10 @@ try:
     YT_TOKENS = json.loads(os.environ.get("YT_TOKENS") or "{}")  # {"MB": "1//0...", "BB": "..."}
 except ValueError:
     YT_TOKENS = {}
+# আলাদা Secret-ও চলবে: YT_REFRESH_MB, YT_REFRESH_KK ... (শেষের অংশ = ফাইলের কোড)
+for _k, _v in os.environ.items():
+    if _k.startswith("YT_REFRESH_") and _k != "YT_REFRESH_TOKEN_1" and _v.strip():
+        YT_TOKENS[_k[len("YT_REFRESH_"):].upper()] = _v.strip()
 
 DEFAULT_PRIVACY = os.environ.get("YT_PRIVACY", "private")      # private | unlisted | public
 PUBLISH_MODE = os.environ.get("PUBLISH_MODE", "now")           # now | schedule
