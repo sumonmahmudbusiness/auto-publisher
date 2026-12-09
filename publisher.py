@@ -56,6 +56,7 @@ GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 FB_VERSION = os.environ.get("FB_GRAPH_VERSION", "")   # empty = unversioned
 
+AI_CONTENT_ALL = os.environ.get("AI_CONTENT_ALL", "true").lower() != "false"   # YouTube "altered/synthetic content" label on every video
 BURST = os.environ.get("BURST", "").lower() == "true"   # dashboard "run all now": ignore per-run cap
 MAX_ATTEMPTS = 3
 MIN_AGE_MIN = 5              # file must be unchanged this long before we touch it
@@ -78,6 +79,17 @@ def _list(v):
         v = v.split(",")
     return [str(x).strip() for x in (v or []) if str(x).strip()]
 
+
+# Channel name written after '||' in the title (English). Wins over the name saved in the dashboard.
+# Edit here, or set env CHANNEL_NAMES='{"MB":"motobuzz"}'.
+CHANNEL_NAMES = {"MB": "motobuzz", "KK": "KRISHI KOLPO", "BB": "Biggan Bee",
+                 "OC": "ODRISHYO CHOKH", "TS": "TECHSM360"}
+CHANNEL_NAMES.update({k: str(v) for k, v in _json_env("CHANNEL_NAMES").items()})
+
+# FALLBACK hashtags per channel code, used only when the AI gave no keywords for a video (max 2 used).
+# Normally the 1-2 extra title hashtags come from the AI keywords (first two tags).
+CHANNEL_HASHTAGS = {"BB": ["science"], "KK": ["agriculture", "farming"], "MB": [], "OC": [], "TS": []}
+CHANNEL_HASHTAGS.update(_json_env("CHANNEL_HASHTAGS"))
 
 # Defaults (env), overridden by ap_settings rows (editable from dashboard)
 DEFAULTS = {
@@ -510,11 +522,13 @@ def ai_metadata(filename, topic, tone=""):
     return gemini_json(
         "You write social-media metadata for a Bengali-language channel. Video topic/file name: "
         f"\"{hint}\". {note}Return ONLY JSON with these keys: "
-        "\"title\": Bengali, max 70 chars, catchy, no clickbait lies; "
-        "\"description\": YouTube description, 2-4 short Bengali lines, then a final line with 3-5 hashtags "
-        "(mix Bengali and English); "
-        "\"tags\": array of up to 8 short search keywords for YouTube's tag field, no # sign, "
-        "mix Bengali and English; "
+        "\"title\": catchy title mixing Bengali and English words naturally, max 60 chars, no channel name, "
+        "no hashtags, no clickbait lies; "
+        "\"description\": detailed YouTube description in Bengali, 4-6 short lines (what the video shows, "
+        "why it matters, a short call to like/subscribe), NO hashtags; "
+        "\"tags\": array of up to 8 search keywords, no # sign, mix Bengali and English; the FIRST TWO must be "
+        "single words (no spaces) that are the most relevant to the title and popular as hashtags "
+        "(never 'shorts' or 'reels'); "
         "\"fb_caption\": caption for Facebook Reels and TikTok: ONE strong Bengali hook line, optionally one more "
         "short line, then 3-5 hashtags (mix Bengali and English), max 300 chars in total, "
         "NOT a copy of the YouTube description.")
@@ -603,19 +617,75 @@ def ensure_hashtags(text, tags, lo=3):
 
 
 def with_shorts_title(title):
-    """Shorts: '#Shorts' must be in the title (kept inside YouTube's 100-char limit)."""
+    """Shorts: '#shorts' (lowercase) must be in the title (kept inside YouTube's 100-char limit)."""
     if "#shorts" in title.lower():
-        return title
-    return title[:100 - len(" #Shorts")].rstrip() + " #Shorts"
+        return re.sub(r"#shorts", "#shorts", title, flags=re.I)
+    return title[:100 - len(" #shorts")].rstrip() + " #shorts"
 
 
-def reels_first(caption):
-    """Facebook Reels: '#reels' is the first hashtag of the caption."""
-    cap = re.sub(r"[ \t]*#reels\b", "", caption, flags=re.I).strip()
-    m = _HT_RE.search(cap)
-    if m:
-        return (cap[:m.start()] + "#reels " + cap[m.start():]).strip()
-    return (cap + "\n\n#reels").strip()
+def channel_hashtags(ckey):
+    ch = CTX["channels"].get(ckey) or {}
+    out = []
+    for t in _list(ch.get("hashtags") or CHANNEL_HASHTAGS.get(ckey) or []):
+        h = "#" + re.sub(r"[\s#]+", "", t)
+        if len(h) > 1 and h.lower() not in [x.lower() for x in out]:
+            out.append(h)
+    return out[:3]
+
+
+def dedupe_hashtags(text):
+    """Keep only the first copy of every hashtag (case-insensitive)."""
+    seen = set()
+
+    def sub(m):
+        k = m.group(0).lower()
+        if k in seen:
+            return ""
+        seen.add(k)
+        return m.group(0)
+    out = _HT_RE.sub(sub, text)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    return re.sub(r" +\n", "\n", out).strip()
+
+
+DEFAULT_PLATFORM_TAGS = ["#shorts", "#reels"]
+
+
+def pick_title_tags(tags, n=2):
+    """The first n AI keywords that work as hashtags (no #shorts/#reels, no spaces)."""
+    skip, out = {"#shorts", "#reels", "#short", "#reel"}, []
+    for t in tags:
+        h = "#" + re.sub(r"[\s#]+", "", str(t))
+        if 1 < len(h) <= 24 and h.lower() not in skip and h.lower() not in [x.lower() for x in out]:
+            out.append(h)
+        if len(out) >= n:
+            break
+    return out
+
+
+def compose_title(base, ckey, is_short, extra_tags=()):
+    """'Title || Channel name #shorts #reels #tag1 #tag2' (max 100 chars, no duplicate hashtags)."""
+    own = _HT_RE.findall(base)
+    text = re.sub(r"\s{2,}", " ", _HT_RE.sub("", base)).strip()
+    name = clean(CHANNEL_NAMES.get(ckey) or (CTX["channels"].get(ckey) or {}).get("name") or "", 30)
+    if "||" in text:
+        name = ""                                  # the title already carries its own '|| name'
+    tags = []
+    for h in (DEFAULT_PLATFORM_TAGS if is_short else []) + own + list(extra_tags):
+        if h.lower() in ("#shorts", "#reels"):
+            h = h.lower()
+        if h.lower() not in [x.lower() for x in tags]:
+            tags.append(h)
+
+    def tail():
+        return (" || " + name if name else "") + (" " + " ".join(tags) if tags else "")
+    while len(tags) > 2 and len(tail()) > 55:
+        tags.pop()
+    if name and len(tail()) > 60:
+        name = name[:20].rstrip()
+    t = tail()
+    text = text[:max(100 - len(t), 0)].rstrip() or "Untitled"
+    return (text + t)[:100]
 
 
 def short_caption(title, tags):
@@ -964,8 +1034,6 @@ def build_metadata(f, meta, tone=""):
     raw_tags = _list(meta["tags"]) if meta.get("tags") else _list(ai.get("tags"))
     tags = clean_tags(raw_tags)
     desc = clean(meta.get("description") or ai.get("description") or "", 4900)
-    if not meta.get("description"):          # AI-written: make sure 3-5 hashtags end the description
-        desc = ensure_hashtags(desc, tags)
     desc = trim_hashtags(desc, 15)
     cap = clean(meta.get("caption") or ai.get("fb_caption") or "", 2000)
     if cap:
@@ -1054,7 +1122,7 @@ def run_extras(video, ckey, f, st, title, desc, tags):
                 creds = fb_creds(ckey)
                 if not creds:
                     raise RuntimeError("Facebook credentials missing")
-                ext = fb_reel(creds[0], creds[1], st["path"], reels_first(caption), when,
+                ext = fb_reel(creds[0], creds[1], st["path"], dedupe_hashtags(reels_first(caption)), when,
                               cover=get_cover(st), warn=lambda m: log(j["id"], "warn", m))
             else:
                 tok = tt_creds(ckey)
@@ -1230,17 +1298,18 @@ def handle_video(f, side, folders, cover=None):
                 log(jid, "warn", "video has no audio track")
             if min(info["width"], info["height"]) < 480:
                 log(jid, "warn", f"low resolution {info['width']}x{info['height']}")
-        if is_short:
-            title = with_shorts_title(title)
-        if is_short and "shorts" not in f"{title} {desc}".lower():
-            desc = (desc + "\n\n#Shorts").strip()
+        base_title = title
+        title = compose_title(title, ckey, is_short,
+                              pick_title_tags(tags, 2) or channel_hashtags(ckey)[:2])
+        # description = the title word for word (with hashtags), then the long description below it
+        desc = dedupe_hashtags(trim_hashtags((title + "\n\n" + desc).strip(), 15))
         if is_short and "Shorts" not in tags:
             tags = clean_tags(tags + ["Shorts"])
         log(jid, "info", f"YouTube upload ({'scheduled ' + sched_text if when else privacy}): {title}")
         if "ai_content" in meta:                 # .txt wins; otherwise the channel setting
             ai_flag = str(meta["ai_content"]).strip().lower() in ("1", "yes", "y", "true", "on", "হ্যাঁ")
         else:
-            ai_flag = bool((ch or {}).get("ai_content"))
+            ai_flag = AI_CONTENT_ALL or bool((ch or {}).get("ai_content"))
         if ai_flag:
             log(jid, "info", "AI-content label on")
         yt_id = yt_upload(token(rt), tmp, title, desc, tags, privacy, when, ai_flag)
@@ -1285,7 +1354,7 @@ def handle_video(f, side, folders, cover=None):
                 log(jid, "warn", f"thumbnail not set: {str(e)[:200]}")
         try:
             plan_extras(vid, ckey, info)
-            left = run_extras(video, ckey, f, st, title, desc, tags)
+            left = run_extras(video, ckey, f, st, base_title, desc, tags)
         except Exception as e:  # noqa
             left = True
             log(jid, "warn", f"other platforms step error: {str(e)[:200]}")
