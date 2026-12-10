@@ -6,6 +6,10 @@ on:
         description: "true = ignore the per-run limit (dashboard: run all now)"
         required: false
         default: "false"
+      scan:
+        description: "true = only check 01_INBOX (names, covers), upload nothing"
+        required: false
+        default: "false"
 concurrency:
   group: publish
   cancel-in-progress: false
@@ -45,6 +49,7 @@ jobs:
           FB_PAGE_TOKEN_TS: ${{ secrets.FB_PAGE_TOKEN_TS }}
           TT_TOKENS: ${{ secrets.TT_TOKENS }}
           BURST: ${{ github.event.inputs.burst }}
+          SCAN: ${{ github.event.inputs.scan }}
           YT_PRIVACY: unlisted
           PUBLISH_MODE: schedule
           DEFAULT_TIMES: "19:00,21:00"
