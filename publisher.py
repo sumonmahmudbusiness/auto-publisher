@@ -57,6 +57,7 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 FB_VERSION = os.environ.get("FB_GRAPH_VERSION", "")   # empty = unversioned
 
 AI_CONTENT_ALL = os.environ.get("AI_CONTENT_ALL", "true").lower() != "false"   # YouTube "altered/synthetic content" label on every video
+SCAN = os.environ.get("SCAN", "").lower() == "true"       # dashboard "scan": only check INBOX, upload nothing
 BURST = os.environ.get("BURST", "").lower() == "true"   # dashboard "run all now": ignore per-run cap
 MAX_ATTEMPTS = 3
 MIN_AGE_MIN = 5              # file must be unchanged this long before we touch it
@@ -356,6 +357,9 @@ def check_yt(r, ok=(200, 201)):
     raise RuntimeError(f"YouTube {r.status_code}: {t[:300]}")
 
 
+YT_FLAGS = {}
+
+
 def yt_upload(tok, path, title, desc, tags, privacy, publish_at, synthetic=False):
     snippet = {"title": title, "description": desc, "categoryId": "22"}
     if tags:
@@ -371,8 +375,9 @@ def yt_upload(tok, path, title, desc, tags, privacy, publish_at, synthetic=False
     hdr = {**auth(tok), "Content-Type": "application/json; charset=UTF-8",
            "X-Upload-Content-Length": str(size), "X-Upload-Content-Type": "video/*"}
     r = requests.post(init_url, headers=hdr, data=json.dumps({"snippet": snippet, "status": status}), timeout=60)
-    if r.status_code == 400 and synthetic and "synthetic" in r.text.lower():
-        print("YouTube did not accept containsSyntheticMedia; uploading without the AI label")
+    if r.status_code == 400 and synthetic:
+        print("YouTube refused the upload with the AI label; retrying without it:", r.text[:200])
+        YT_FLAGS["label_dropped"] = True
         status.pop("containsSyntheticMedia", None)
         r = requests.post(init_url, headers=hdr, data=json.dumps({"snippet": snippet, "status": status}), timeout=60)
     check_yt(r, ok=(200,))
@@ -526,11 +531,11 @@ def ai_metadata(filename, topic, tone=""):
         "no hashtags, no clickbait lies; "
         "\"description\": detailed YouTube description in Bengali, 4-6 short lines (what the video shows, "
         "why it matters, a short call to like/subscribe), NO hashtags; "
-        "\"tags\": array of up to 8 search keywords, no # sign, mix Bengali and English; the FIRST TWO must be "
+        "\"tags\": array of EXACTLY 7 relevant search keywords for this video, no # sign, mix Bengali and English; the FIRST TWO must be "
         "single words (no spaces) that are the most relevant to the title and popular as hashtags "
         "(never 'shorts' or 'reels'); "
         "\"fb_caption\": caption for Facebook Reels and TikTok: ONE strong Bengali hook line, optionally one more "
-        "short line, then 3-5 hashtags (mix Bengali and English), max 300 chars in total, "
+        "short line, then 4-5 relevant hashtags (mix Bengali and English, never #shorts), max 300 chars in total, "
         "NOT a copy of the YouTube description.")
 
 
@@ -582,6 +587,31 @@ def clean_tags(tags):
 
 
 _HT_RE = re.compile(r"#[^\s#]+")
+
+
+def yt_tags(tags, base_title, ckey, is_short, hi=7):
+    """YouTube's tag field: 6-7 relevant tags (AI keywords first; if too few, words from the title,
+    then the channel's own tags). Shorts: up to 6 relevant + 'Shorts' = 7."""
+    out = []
+
+    def add(t):
+        t = clean(str(t).lstrip("#"), 40)
+        if t and t.lower() not in ("shorts", "reels") and t.lower() not in [x.lower() for x in out]:
+            out.append(t)
+    cap = hi - 1 if is_short else hi
+    for t in tags:
+        add(t)
+    if len(out) < cap:
+        for w in re.split(r"[\s_|,:;!?.()\-]+", _HT_RE.sub("", (base_title or "").split("||")[0])):
+            if len(w) >= 2:
+                add(w)
+        for h in channel_hashtags(ckey):
+            add(h)
+        add(CHANNEL_NAMES.get(ckey) or "")
+    out = out[:cap]
+    if is_short:
+        out.append("Shorts")
+    return clean_tags(out)
 
 
 def hashtags_from(tags, n=5):
@@ -648,7 +678,7 @@ def dedupe_hashtags(text):
     return re.sub(r" +\n", "\n", out).strip()
 
 
-DEFAULT_PLATFORM_TAGS = ["#shorts", "#reels"]
+DEFAULT_PLATFORM_TAGS = ["#shorts"]          # YouTube title: only #shorts (Shorts only); #reels belongs to Facebook
 
 
 def pick_title_tags(tags, n=2):
@@ -664,7 +694,7 @@ def pick_title_tags(tags, n=2):
 
 
 def compose_title(base, ckey, is_short, extra_tags=()):
-    """'Title || Channel name #shorts #reels #tag1 #tag2' (max 100 chars, no duplicate hashtags)."""
+    """'Title || Channel name #shorts #tag1 #tag2' (Shorts) or '... #tag1 #tag2' (long video); max 100 chars, no duplicate hashtags."""
     own = _HT_RE.findall(base)
     text = re.sub(r"\s{2,}", " ", _HT_RE.sub("", base)).strip()
     name = clean(CHANNEL_NAMES.get(ckey) or (CTX["channels"].get(ckey) or {}).get("name") or "", 30)
@@ -686,6 +716,24 @@ def compose_title(base, ckey, is_short, extra_tags=()):
     t = tail()
     text = text[:max(100 - len(t), 0)].rstrip() or "Untitled"
     return (text + t)[:100]
+
+
+def reels_first(text, tags=(), n=5):
+    """Facebook Reels caption: the hook text, then one hashtag line: '#reels' + 4-5 relevant hashtags.
+    Relevant = hashtags already in the caption first, then the video's keywords. Never #shorts."""
+    text = (text or "").strip()
+    skip = {"#shorts", "#short", "#reels", "#reel"}
+    cand = _HT_RE.findall(text) + ["#" + re.sub(r"[\s#]+", "", str(t)) for t in tags]
+    rel = []
+    for h in cand:
+        if 1 < len(h) <= 30 and h.lower() not in skip and h.lower() not in [x.lower() for x in rel]:
+            rel.append(h)
+        if len(rel) >= n:
+            break
+    body = re.sub(r"[ \t]{2,}", " ", _HT_RE.sub("", text))
+    body = re.sub(r" *\n", "\n", body)
+    body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    return (body + "\n\n" + " ".join(["#reels"] + rel)).strip()
 
 
 def short_caption(title, tags):
@@ -755,6 +803,10 @@ def next_free_slot(ckey, jid):
     taken = {iso_min(parse_iso(r["scheduled_at"])) for r in rows if r["id"] != jid and r.get("scheduled_at")}
     base = now.astimezone(DHAKA).date()
     times = slot_times(ckey)
+    own = valid_times((CTX["channels"].get(ckey) or {}).get("publish_times") or [])
+    log(jid, "info", f"schedule slots for {ckey}: {', '.join(times)} ({'from app' if own else 'DEFAULT - app times not synced'})")
+    if not own:
+        alert("warn", f"{ckey}: অ্যাপ থেকে শিডিউল সময় আসেনি, ডিফল্ট {', '.join(times)} ধরা হয়েছে (অ্যাপ → পাবলিশ → অ্যাপ মিল → সিঙ্ক)", dedupe_hours=12)
     for d in range(0, 90):
         day = base + timedelta(days=d)
         for t in times:
@@ -1122,7 +1174,7 @@ def run_extras(video, ckey, f, st, title, desc, tags):
                 creds = fb_creds(ckey)
                 if not creds:
                     raise RuntimeError("Facebook credentials missing")
-                ext = fb_reel(creds[0], creds[1], st["path"], dedupe_hashtags(reels_first(caption)), when,
+                ext = fb_reel(creds[0], creds[1], st["path"], dedupe_hashtags(reels_first(caption, tags)), when,
                               cover=get_cover(st), warn=lambda m: log(j["id"], "warn", m))
             else:
                 tok = tt_creds(ckey)
@@ -1302,9 +1354,10 @@ def handle_video(f, side, folders, cover=None):
         title = compose_title(title, ckey, is_short,
                               pick_title_tags(tags, 2) or channel_hashtags(ckey)[:2])
         # description = the title word for word (with hashtags), then the long description below it
-        desc = dedupe_hashtags(trim_hashtags((title + "\n\n" + desc).strip(), 15))
-        if is_short and "Shorts" not in tags:
-            tags = clean_tags(tags + ["Shorts"])
+        desc = (title + "\n\n" + desc).strip()
+        desc = ensure_hashtags(desc, [t for t in tags if str(t).lower().lstrip("#") not in ("reels", "reel")], lo=6)
+        desc = dedupe_hashtags(trim_hashtags(desc, 15))
+        tags = yt_tags(tags, base_title, ckey, is_short)       # 6-7 relevant YouTube tags
         log(jid, "info", f"YouTube upload ({'scheduled ' + sched_text if when else privacy}): {title}")
         if "ai_content" in meta:                 # .txt wins; otherwise the channel setting
             ai_flag = str(meta["ai_content"]).strip().lower() in ("1", "yes", "y", "true", "on", "হ্যাঁ")
@@ -1312,7 +1365,11 @@ def handle_video(f, side, folders, cover=None):
             ai_flag = AI_CONTENT_ALL or bool((ch or {}).get("ai_content"))
         if ai_flag:
             log(jid, "info", "AI-content label on")
+        YT_FLAGS.clear()
         yt_id = yt_upload(token(rt), tmp, title, desc, tags, privacy, when, ai_flag)
+        if ai_flag and YT_FLAGS.get("label_dropped"):
+            log(jid, "warn", "YouTube did not accept the AI-content label; uploaded WITHOUT it")
+            alert("warn", f"AI লেবেল বসেনি (YouTube নেয়নি): {title} — YouTube Studio-তে হাতে দিন")
     except (QuotaError, AuthError) as e:
         set_job(status="pending", attempts=attempts - 1, error=str(e)[:300])
         set_video(status="inbox")
@@ -1352,6 +1409,7 @@ def handle_video(f, side, folders, cover=None):
                 set_video(thumb_set=True)
             except Exception as e:  # noqa
                 log(jid, "warn", f"thumbnail not set: {str(e)[:200]}")
+                alert("warn", f"থাম্বনেইল বসেনি: {title} — {str(e)[:120]} (চ্যানেল ভেরিফাইড না হলে YouTube কাস্টম থাম্বনেইল নেয় না)", dedupe_hours=6)
         try:
             plan_extras(vid, ckey, info)
             left = run_extras(video, ckey, f, st, base_title, desc, tags)
@@ -1376,8 +1434,79 @@ def handle_video(f, side, folders, cover=None):
     return True
 
 
+SCAN_BAD = re.compile(r'[?!:/\\"<>|.]')
+
+
+def scan_inbox(items):
+    """Pre-run check of 01_INBOX (uploads nothing): file-name rules and missing covers."""
+    vids = [x for x in items if is_video(x)]
+    covers = {os.path.splitext(x["name"])[0].lower(): x for x in items if is_image(x)}
+    vbases, out = {}, []
+    for f in vids:
+        base = os.path.splitext(f["name"])[0]
+        errs, warns = [], []
+        m = re.match(r"^([A-Z]{2,3})_(.+)$", base)
+        if not m:
+            errs.append("নাম কোড_শব্দ ফরম্যাটে নয় (যেমন KK_আদা_হলুদ_চাষ)")
+        else:
+            code, rest = m.groups()
+            if code not in YT_TOKENS and code not in CTX["channels"]:
+                errs.append(f"চ্যানেল কোড {code} অচেনা (টোকেন/চ্যানেল নেই)")
+            elif code not in YT_TOKENS:
+                warns.append(f"{code}-এর YouTube টোকেন নেই")
+            if not valid_times((CTX["channels"].get(code) or {}).get("publish_times") or []):
+                warns.append(f"{code}-এর শিডিউল সময় অ্যাপ থেকে সিঙ্ক হয়নি (ডিফল্ট সময় ব্যবহার হবে)")
+            words = rest.split("_")
+            if "" in words:
+                warns.append("খালি শব্দ (__ বা শেষে _)")
+            n = len([w for w in words if w])
+            if not 3 <= n <= 6:
+                warns.append(f"শব্দ {n}টি (৩–৬টি হওয়া উচিত)")
+        bad = sorted(set(SCAN_BAD.findall(base)))
+        if bad:
+            errs.append("নিষিদ্ধ চিহ্ন: " + " ".join(bad))
+        if " " in base:
+            warns.append("ফাঁকা স্থান আছে, _ ব্যবহার করুন")
+        if len(base) > 60:
+            warns.append(f"নাম {len(base)} অক্ষর (৬০-এর মধ্যে রাখুন)")
+        if base.lower() in vbases:
+            errs.append("একই নামে আরও একটি ভিডিও আছে")
+        vbases[base.lower()] = 1
+        cover = covers.get(base.lower())
+        if not cover:
+            warns.append("কভার (.jpg) নেই")
+        elif int(cover.get("size") or 0) > YT_THUMB_MAX * 4:
+            warns.append("কভার ছবি অনেক বড়, ছোট করে নেওয়া হবে")
+        out.append({"name": f["name"], "base": base, "cover": bool(cover),
+                    "level": "err" if errs else ("warn" if warns else "ok"), "msgs": errs + warns})
+    for key, x in covers.items():
+        if key not in vbases:
+            out.append({"name": x["name"], "base": os.path.splitext(x["name"])[0], "cover": True, "level": "warn",
+                        "msgs": ["এই নামের কোনো ভিডিও নেই (নাম মেলেনি?)"]})
+    return out
+
+
+def scan_main():
+    dtok = dr()
+    inbox = find_folder(dtok, "01_INBOX")
+    load_ctx()
+    res = scan_inbox(list_folder(dtok, inbox))
+    cnt = {k: sum(1 for r in res if r["level"] == k) for k in ("ok", "warn", "err")}
+    for r in res:
+        print(f"[{r['level']}] {r['name']}: {'; '.join(r['msgs']) or 'ঠিক আছে'}")
+    set_setting("scan_result", {"at": now_utc().isoformat(), "counts": cnt, "items": res[:60]})
+    bad = [r["base"] for r in res if r["level"] != "ok"][:3]
+    msg = f"INBOX স্ক্যান: ✅ {cnt['ok']}টি ঠিক, ⚠️ {cnt['warn']}টি সতর্কতা, ❌ {cnt['err']}টি ত্রুটি"
+    if bad:
+        msg += " — " + ", ".join(bad)
+    alert("error" if cnt["err"] else ("warn" if cnt["warn"] else "info"), msg)
+
+
 def main():
     load_settings()
+    if SCAN:
+        scan_main()
+        return
     if CFG["paused"]:
         print("Automation paused.")
         return
