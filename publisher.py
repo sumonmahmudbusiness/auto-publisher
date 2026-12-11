@@ -501,8 +501,15 @@ def fb_reel(page_id, tok, path, caption, when, cover=None, warn=print):
 
 
 # ---------- AI (Gemini) ----------
+AI_FAIL = {}
+
+
 def gemini_json(prompt):
-    if not (GEMINI_KEY and CFG["ai_enabled"]):
+    if not GEMINI_KEY:
+        AI_FAIL["why"] = "GEMINI_API_KEY secret নেই"
+        return None
+    if not CFG["ai_enabled"]:
+        AI_FAIL["why"] = "সেটিংসে AI বন্ধ"
         return None
     try:
         r = requests.post(
@@ -511,12 +518,16 @@ def gemini_json(prompt):
             json={"contents": [{"parts": [{"text": prompt}]}],
                   "generationConfig": {"responseMimeType": "application/json", "temperature": 0.8}},
             timeout=60)
-        r.raise_for_status()
+        if r.status_code != 200:
+            AI_FAIL["why"] = f"Gemini HTTP {r.status_code}: {r.text[:120]}"
+            print("AI failed:", AI_FAIL["why"])
+            return None
         txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
         txt = re.sub(r"^```(?:json)?|```$", "", txt.strip(), flags=re.M).strip()
         j = json.loads(txt)
         return j if isinstance(j, dict) else None
     except Exception as e:  # noqa
+        AI_FAIL["why"] = f"{type(e).__name__}: {str(e)[:120]}"
         print("AI failed:", e)
         return None
 
@@ -1077,6 +1088,36 @@ def maintenance_due():
 
 
 # ---------- One video ----------
+def fallback_desc(title, ckey):
+    """Used only when the AI gave no description: never upload an empty description."""
+    nm = CHANNEL_NAMES.get(ckey) or ""
+    lines = [f"{title} — এই ভিডিওতে বিষয়টি সহজ ভাষায় তুলে ধরা হয়েছে।",
+             "ভিডিওটি কাজে লাগলে লাইক দিন এবং বন্ধুদের সাথে শেয়ার করুন।"]
+    if nm:
+        lines.append(f"আরও নতুন ভিডিওর জন্য {nm} চ্যানেল সাবস্ক্রাইব করুন, সাথে থাকুন।")
+    return "\n".join(lines)
+
+
+def related_block(ckey, vid, n=3):
+    """'আরও দেখুন' lines: links to this channel's latest published videos (needs their YouTube ids)."""
+    try:
+        rows = sb("GET", "ap_videos", params={
+            "channel_code": f"eq.{ckey}", "status": "eq.published", "id": f"neq.{vid}",
+            "select": "id,title", "order": "created_at.desc", "limit": str(n)})
+        if not rows:
+            return ""
+        ids = ",".join(str(r["id"]) for r in rows)
+        jobs = sb("GET", "ap_publish_jobs", params={
+            "video_id": f"in.({ids})", "platform": "eq.youtube", "status": "eq.done",
+            "select": "video_id,external_id"})
+        yt = {j["video_id"]: j["external_id"] for j in jobs if j.get("external_id")}
+        lines = [f"▶ {clean(r.get('title') or '', 70)}: https://youtu.be/{yt[r['id']]}" for r in rows if r["id"] in yt]
+        return ("আরও দেখুন:\n" + "\n".join(lines)) if lines else ""
+    except Exception as e:  # noqa
+        print("related block failed:", e)
+        return ""
+
+
 def build_metadata(f, meta, tone=""):
     ai = None
     if not (meta.get("title") and meta.get("description") and meta.get("tags")):
@@ -1287,6 +1328,9 @@ def handle_video(f, side, folders, cover=None):
                     print("move duplicate failed:", e)
                 return False
         title, desc, tags, used_ai, fb_cap = build_metadata(f, meta, (ch or {}).get("tone") or "")
+        if not used_ai and not (meta.get("title") and meta.get("description") and meta.get("tags")):
+            why = AI_FAIL.get("why") or "অজানা কারণ"
+            alert("warn", f"AI বর্ণনা/ট্যাগ তৈরি হয়নি ({why}) — সাধারণ বর্ণনা ব্যবহার হবে", dedupe_hours=6)
         waiting = CFG["require_approval"]
         video = sb("POST", "ap_videos", json={
             "drive_file_id": f["id"], "file_name": f["name"], "title": title, "description": desc,
@@ -1354,10 +1398,12 @@ def handle_video(f, side, folders, cover=None):
         title = compose_title(title, ckey, is_short,
                               pick_title_tags(tags, 2) or channel_hashtags(ckey)[:2])
         # description = the title word for word (with hashtags), then the long description below it
-        desc = (title + "\n\n" + desc).strip()
-        desc = ensure_hashtags(desc, [t for t in tags if str(t).lower().lstrip("#") not in ("reels", "reel")], lo=6)
+        body = desc.strip() or fallback_desc(base_title, ckey)
+        rel = related_block(ckey, video["id"])
+        desc = (title + "\n\n" + body + ("\n\n" + rel if rel else "")).strip()
+        tags = yt_tags(tags, base_title, ckey, is_short)       # 6-7 relevant YouTube tags (title words if AI gave none)
+        desc = ensure_hashtags(desc, [t for t in tags if str(t).lower() not in ("shorts", "reels", "reel")], lo=7)
         desc = dedupe_hashtags(trim_hashtags(desc, 15))
-        tags = yt_tags(tags, base_title, ckey, is_short)       # 6-7 relevant YouTube tags
         log(jid, "info", f"YouTube upload ({'scheduled ' + sched_text if when else privacy}): {title}")
         if "ai_content" in meta:                 # .txt wins; otherwise the channel setting
             ai_flag = str(meta["ai_content"]).strip().lower() in ("1", "yes", "y", "true", "on", "হ্যাঁ")
