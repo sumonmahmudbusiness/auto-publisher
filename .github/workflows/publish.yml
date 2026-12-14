@@ -1,5 +1,7 @@
 name: Publish
 on:
+  schedule:
+    - cron: "*/15 * * * *"      # only acts when the dashboard Auto switch is ON
   workflow_dispatch:
     inputs:
       burst:
@@ -18,14 +20,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - name: Auto switch (scheduled runs only)
+        id: gate
+        if: github.event_name == 'schedule'
+        env:
+          U: ${{ secrets.SUPABASE_URL }}
+          K: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          v=$(curl -s "$U/rest/v1/ap_settings?key=eq.auto_upload&select=value" -H "apikey: $K" -H "Authorization: Bearer $K" || true)
+          echo "auto_upload row: $v"
+          if echo "$v" | grep -q '"value":true'; then echo "go=true" >> $GITHUB_OUTPUT; else echo "go=false" >> $GITHUB_OUTPUT; fi
       - uses: actions/checkout@v4
+        if: steps.gate.outputs.go != 'false'
       - uses: actions/setup-python@v5
+        if: steps.gate.outputs.go != 'false'
         with:
           python-version: "3.12"
       - run: pip install requests
+        if: steps.gate.outputs.go != 'false'
       - name: ffmpeg (only if missing)
+        if: steps.gate.outputs.go != 'false'
         run: which ffprobe >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
       - run: python publisher.py
+        if: steps.gate.outputs.go != 'false'
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
