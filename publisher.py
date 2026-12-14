@@ -16,7 +16,7 @@ v4.1
 - Own thumbnail: MB_name.jpg/.png next to MB_name.mp4 in INBOX -> YouTube (+ Facebook Reels, best effort)
 - YouTube 'altered/synthetic content' label (channel setting ai_content, or 'ai_content: yes' in the .txt)
 """
-import os, re, sys, json, tempfile, subprocess
+import os, re, sys, json, time, tempfile, subprocess
 from datetime import datetime, timezone, timedelta
 import requests
 
@@ -107,6 +107,7 @@ DEFAULTS = {
     "flop_views": 50,
     "fb_enabled": True,
     "tiktok_enabled": False,
+    "auto_upload": False,          # dashboard switch: scheduled (cron) runs only upload when this is ON
 }
 CFG = dict(DEFAULTS)
 CTX = {"channels": {}, "hour_avg": {}, "samples": 0, "folders": {}, "health": {}}
@@ -391,10 +392,23 @@ def yt_upload(tok, path, title, desc, tags, privacy, publish_at, synthetic=False
 
 def yt_set_thumb(tok, yt_id, img_path):
     with open(img_path, "rb") as f:
+        data = f.read()
+    mime = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+    last = None
+    for attempt in range(3):                 # a just-uploaded video can refuse the cover for a few seconds
         r = requests.post(
             f"https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={yt_id}&uploadType=media",
-            headers={**auth(tok), "Content-Type": "image/jpeg"}, data=f.read(), timeout=120)
-    check_yt(r)
+            headers={**auth(tok), "Content-Type": mime}, data=data, timeout=120)
+        try:
+            check_yt(r)
+            return
+        except (AuthError, QuotaError):
+            raise
+        except Exception as e:  # noqa
+            last = e
+            if attempt < 2:
+                time.sleep(10 * (attempt + 1))
+    raise last
 
 
 def yt_set_title(tok, yt_id, new_title):
@@ -487,16 +501,25 @@ def fb_reel(page_id, tok, path, caption, when, cover=None, warn=print):
     if r3.status_code != 200 or not r3.json().get("success", False):
         raise RuntimeError(f"Facebook finish: {r3.text[:250]}")
     if cover:                       # best effort: a refused cover must never fail the Reel
-        try:
-            with open(cover, "rb") as cf:
-                r4 = requests.post(
-                    f"https://graph.facebook.com/{FB_VERSION + '/' if FB_VERSION else ''}{vid}/thumbnails",
-                    data={"is_preferred": "true", "access_token": tok},
-                    files={"source": ("cover.jpg", cf, "image/jpeg")}, timeout=120)
-            if r4.status_code != 200 or not r4.json().get("success", False):
-                warn(f"Facebook cover not set: {r4.text[:200]}")
-        except Exception as e:  # noqa
-            warn(f"Facebook cover not set: {str(e)[:200]}")
+        gv = f"https://graph.facebook.com/{FB_VERSION + '/' if FB_VERSION else ''}"
+        err = ""
+        for attempt in range(4):
+            try:
+                if attempt:
+                    time.sleep(20)       # Facebook is still processing the Reel: wait, then try again
+                with open(cover, "rb") as cf:
+                    r4 = requests.post(
+                        f"{gv}{vid}/thumbnails",
+                        data={"is_preferred": "true", "access_token": tok},
+                        files={"source": ("cover.jpg", cf, "image/jpeg")}, timeout=120)
+                if r4.status_code == 200 and r4.json().get("success", False):
+                    err = ""
+                    break
+                err = r4.text[:200]
+            except Exception as e:  # noqa
+                err = str(e)[:200]
+        if err:
+            warn(f"Facebook কভার বসেনি: {err}")
     return vid
 
 
@@ -511,25 +534,45 @@ def gemini_json(prompt):
     if not CFG["ai_enabled"]:
         AI_FAIL["why"] = "সেটিংসে AI বন্ধ"
         return None
-    try:
-        r = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
-            params={"key": GEMINI_KEY},
-            json={"contents": [{"parts": [{"text": prompt}]}],
-                  "generationConfig": {"responseMimeType": "application/json", "temperature": 0.8}},
-            timeout=60)
-        if r.status_code != 200:
-            AI_FAIL["why"] = f"Gemini HTTP {r.status_code}: {r.text[:120]}"
-            print("AI failed:", AI_FAIL["why"])
-            return None
-        txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        txt = re.sub(r"^```(?:json)?|```$", "", txt.strip(), flags=re.M).strip()
-        j = json.loads(txt)
-        return j if isinstance(j, dict) else None
-    except Exception as e:  # noqa
-        AI_FAIL["why"] = f"{type(e).__name__}: {str(e)[:120]}"
-        print("AI failed:", e)
-        return None
+    models = []
+    for m in (GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"):
+        if m and m not in models:
+            models.append(m)
+    why = []
+    for model in models:
+        for attempt in range(2):
+            try:
+                gc = {"responseMimeType": "application/json", "temperature": 0.8, "maxOutputTokens": 4096}
+                if "2.5" in model:
+                    gc["thinkingConfig"] = {"thinkingBudget": 0}     # thinking tokens can cut the JSON short
+                r = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    params={"key": GEMINI_KEY},
+                    json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gc},
+                    timeout=60)
+                if r.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                    time.sleep(8)
+                    continue
+                if r.status_code != 200:
+                    why.append(f"{model} HTTP {r.status_code}: {r.text[:100]}")
+                    break                                           # next model
+                parts = r.json()["candidates"][0]["content"]["parts"]
+                txt = "".join(x.get("text", "") for x in parts)
+                txt = re.sub(r"^```(?:json)?|```$", "", txt.strip(), flags=re.M).strip()
+                j = json.loads(txt)
+                if isinstance(j, list) and j and isinstance(j[0], dict):
+                    j = j[0]
+                if isinstance(j, dict):
+                    return j
+                why.append(f"{model}: JSON object নয়")
+                break
+            except Exception as e:  # noqa
+                why.append(f"{model} {type(e).__name__}: {str(e)[:80]}")
+                if attempt == 0:
+                    time.sleep(3)
+    AI_FAIL["why"] = " | ".join(why)[:300] or "অজানা কারণ"
+    print("AI failed:", AI_FAIL["why"])
+    return None
 
 
 def ai_metadata(filename, topic, tone=""):
@@ -1216,7 +1259,8 @@ def run_extras(video, ckey, f, st, title, desc, tags):
                 if not creds:
                     raise RuntimeError("Facebook credentials missing")
                 ext = fb_reel(creds[0], creds[1], st["path"], dedupe_hashtags(reels_first(caption, tags)), when,
-                              cover=get_cover(st), warn=lambda m: log(j["id"], "warn", m))
+                              cover=get_cover(st),
+                              warn=lambda m: (log(j["id"], "warn", m), alert("warn", m + " — " + str(title)[:60], dedupe_hours=6)))
             else:
                 tok = tt_creds(ckey)
                 if not tok:
@@ -1550,6 +1594,9 @@ def scan_main():
 
 def main():
     load_settings()
+    if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and not CFG["auto_upload"]:
+        print("Auto upload switch is OFF - scheduled run skipped.")
+        return
     if SCAN:
         scan_main()
         return
